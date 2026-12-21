@@ -141,8 +141,12 @@ module Citri
                  end
                  limit = Integer(params['limit'], exception: false)
                  limit = nil if limit.nil? || limit <= 0
-                 return [200, {'content-type' => 'application/json'},
-                        [JSON.generate(@metrics.snapshot(all_requests: params['all_requests'] == 'true', limit: limit))]]
+                 snapshot = @metrics.snapshot(all_requests: params['all_requests'] == 'true', limit: limit)
+                 payload = {engine: {model: model_id, max_context: context_size,
+                                     images: properties.dig(:modalities, :vision) == true}}
+                   .merge(snapshot)
+                   .merge(totals: snapshot[:totals].merge(created: @openai_created), time: Time.now.to_f)
+                 return [200, {'content-type' => 'application/json'}, [JSON.generate(payload)]]
                when '/monitor'
                  return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
                  return [200, {'content-type' => 'text/html'}, [MonitorPage.monitor_page]]

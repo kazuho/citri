@@ -199,7 +199,8 @@ class OpenAITest < Minitest::Test
     status, headers, body = get(engine, '/metrics')
     assert_equal [200, 'application/json'], [status, headers['content-type']]
     snapshot = JSON.parse(body.join)
-    assert_equal %w[live requests requests_kept totals stats finish_counts].sort, snapshot.keys.sort
+    assert_equal %w[engine live requests requests_kept time totals stats finish_counts].sort, snapshot.keys.sort
+    assert_equal({'model' => 'fake', 'max_context' => 16, 'images' => false}, snapshot['engine'])
     assert_equal 1, snapshot['totals']['requests']
 
     status, headers, body = get(engine, '/metrics/prometheus')
