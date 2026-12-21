@@ -72,9 +72,10 @@ module Citri
           .cum-total { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 10px; }
           /* Lemon component (ported from Lemon.svelte), palette mapped to the page tokens.
              --citron-juice is driven by the current phase; --citron-juice-dark follows it. */
-          .lemon { display: block; width: 130px; height: auto;
-                   --citron-pulp: var(--card); --citron-peel: var(--juice); --citron-juice: var(--juice);
-                   --citron-juice-dark: var(--warning); --citron-leaf: var(--success); }
+          .lemon { width: 100%; max-width: 220px; height: auto; display: block;
+                   --citron-pulp: var(--card, #fbf3c4); --citron-peel: var(--juice, #b89b00);
+                   --citron-juice: var(--juice, #f5cf1e);
+                   --citron-juice-dark: var(--warning, #e6b800); --citron-leaf: var(--success, #5e9e3a); }
           .lemon .pulp { fill: var(--citron-pulp); }
           .lemon .peel { fill: none; stroke: var(--citron-peel); stroke-width: 3; stroke-linejoin: round; }
           .lemon .juice { fill: var(--citron-juice); }
@@ -82,7 +83,8 @@ module Citri
           .lemon .shine { fill: none; stroke: #fff; stroke-width: 5; stroke-linecap: round; opacity: 0.7; }
           .lemon .leaf { fill: var(--citron-leaf); stroke: #3f7a25; stroke-width: 1.5; stroke-linejoin: round; }
           .lemon .vein { fill: none; stroke: #3f7a25; stroke-width: 1.5; stroke-linecap: round; }
-          .lemon .level { transition: transform 300ms ease; }
+          .lemon .level { transition: transform 0.6s ease; }
+          .lemon .pct { fill: currentColor; font-size: 16px; font-weight: 500; font-family: inherit; }
           .lemon .wv1 { animation: wv 2.2s linear infinite; }
           .lemon .wv2 { animation: wv 3.4s linear infinite reverse; }
           @keyframes wv { to { transform: translateX(-80px); } }
@@ -155,7 +157,7 @@ module Citri
               </div>
               <div class="wip-body">
                 <div class="citri-col">
-                  <svg viewBox="150 70 380 375" role="img" aria-label="idle" id="citri-svg" class="lemon">
+                  <svg viewBox="150 70 380 375" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="idle" id="citri-svg" class="lemon">
                     <defs>
                       <clipPath id="citron-clip">
                         <path d="M186 200 C200 190 220 170 245 140 C285 100 395 100 435 140 C460 170 480 190 494 200 C480 210 460 230 435 260 C395 300 285 300 245 260 C220 230 200 210 186 200 Z" />
@@ -174,6 +176,7 @@ module Citri
                     <path d="M258 160 C272 142 296 130 322 126" class="shine" />
                     <path d="M338 112 C338 92 362 82 388 86 C382 106 362 116 338 112 Z" class="leaf" />
                     <path d="M338 112 C350 104 364 96 380 90" class="vein" />
+                    <text x="340" y="420" text-anchor="middle" class="pct" id="lemon-pct">0 %</text>
                     <g id="drops-group" style="--drop-dur: 1.5s; --drop-state: paused;">
                       <g transform="translate(305,286)">
                         <path class="drop" d="M0 0 C5 8 8 12 8 17 A8 8 0 0 1 -8 17 C-8 12 -5 8 0 0 Z" style="animation-delay: 0s;" />
@@ -355,6 +358,8 @@ module Citri
           $('juice').setAttribute('transform', 'translate(0,' + (300 - 195 * juicePct / 100) + ')');
           const svg = $('citri-svg');
           svg.style.setProperty('--citron-juice', juiceColor(live.phase, !p.isReading && !p.isGenerating));
+          svg.setAttribute('aria-valuenow', Math.round(juicePct));
+          $('lemon-pct').textContent = Math.round(juicePct) + ' %';
           $('dot-read').style.background = p.isReading ? 'var(--info)' : 'var(--muted)';
           $('dot-gen').style.background = p.isGenerating ? 'var(--success)' : 'var(--muted)';
           badge($('badge'), live.busy ? 'warning' : 'success', live.busy ? 'busy' : 'idle');

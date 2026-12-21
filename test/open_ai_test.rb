@@ -184,6 +184,20 @@ class OpenAITest < Minitest::Test
     # Both theme blocks must define --juice (the lemon uses it in dark and light).
     assert_includes html, '--warning: #ffb347; --juice: oklch(0.82 0.17 95);'
     assert_includes html, '--warning: #b06e00; --juice: oklch(0.72 0.16 95);'
+    # Lemon.svelte proposal fidelity details (PO decision).
+    assert_includes html, 'role="progressbar"'
+    assert_includes html, 'aria-valuemin="0"'
+    assert_includes html, 'aria-valuemax="100"'
+    assert_includes html, "svg.setAttribute('aria-valuenow', Math.round(juicePct));"
+    assert_includes html, 'id="lemon-pct"'
+    assert_includes html, "textContent = Math.round(juicePct) + ' %'"
+    assert_includes html, '.lemon .level { transition: transform 0.6s ease; }'
+    assert_includes html, 'max-width: 220px'
+    assert_includes html, 'var(--card, #fbf3c4)'
+    assert_includes html, 'var(--juice, #b89b00)'
+    assert_includes html, 'var(--juice, #f5cf1e)'
+    assert_includes html, 'var(--warning, #e6b800)'
+    assert_includes html, 'var(--success, #5e9e3a)'
   end
 
   def test_local_client_reads_streamed_and_buffered_replies
