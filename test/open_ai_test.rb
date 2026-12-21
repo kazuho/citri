@@ -189,10 +189,8 @@ class OpenAITest < Minitest::Test
     assert_includes html, 'aria-valuemin="0"'
     assert_includes html, 'aria-valuemax="100"'
     assert_includes html, "svg.setAttribute('aria-valuenow', Math.round(juicePct));"
-    assert_includes html, 'id="lemon-pct"'
-    assert_includes html, "textContent = Math.round(juicePct) + ' %'"
     assert_includes html, '.lemon .level { transition: transform 0.6s ease; }'
-    assert_includes html, 'max-width: 220px'
+    assert_includes html, 'max-width: 165px'
     assert_includes html, 'var(--card, #fbf3c4)'
     assert_includes html, 'var(--juice, #b89b00)'
     assert_includes html, 'var(--juice, #f5cf1e)'
