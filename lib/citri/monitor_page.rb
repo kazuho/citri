@@ -70,19 +70,44 @@ module Citri
           .cum-grid div { display: flex; flex-direction: column; }
           .cum-grid .label { font-size: 12px; }
           .cum-total { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 10px; }
-          .citri-juice { transition: transform 300ms; }
-          .citri-leaf { transition: fill 400ms; }
-          .citri-drop { animation: citri-fall var(--drop-dur, 1.5s) ease-in infinite;
-                         animation-play-state: var(--drop-state, running); }
-          @keyframes citri-fall {
-            0% { transform: translateY(0); opacity: 0; }
-            15% { opacity: 1; }
-            80% { opacity: 1; }
-            100% { transform: translateY(20px); opacity: 0; }
+          /* Lemon component (ported from Lemon.svelte), palette mapped to the page tokens.
+             --citron-juice is driven by the current phase; --citron-juice-dark follows it. */
+          .lemon { display: block; width: 130px; height: auto;
+                   --citron-pulp: var(--card); --citron-peel: var(--juice); --citron-juice: var(--juice);
+                   --citron-juice-dark: var(--warning); --citron-leaf: var(--success); }
+          .lemon .pulp { fill: var(--citron-pulp); }
+          .lemon .peel { fill: none; stroke: var(--citron-peel); stroke-width: 3; stroke-linejoin: round; }
+          .lemon .juice { fill: var(--citron-juice); }
+          .lemon .juice-dark { fill: var(--citron-juice-dark); }
+          .lemon .shine { fill: none; stroke: #fff; stroke-width: 5; stroke-linecap: round; opacity: 0.7; }
+          .lemon .leaf { fill: var(--citron-leaf); stroke: #3f7a25; stroke-width: 1.5; stroke-linejoin: round; }
+          .lemon .vein { fill: none; stroke: #3f7a25; stroke-width: 1.5; stroke-linecap: round; }
+          .lemon .level { transition: transform 300ms ease; }
+          .lemon .wv1 { animation: wv 2.2s linear infinite; }
+          .lemon .wv2 { animation: wv 3.4s linear infinite reverse; }
+          @keyframes wv { to { transform: translateX(-80px); } }
+          .lemon .drop { fill: var(--citron-juice); stroke: var(--citron-peel); stroke-width: 1;
+                         transform-origin: 0 0; transform: scale(0);
+                         animation: dr var(--drop-dur, 1.5s) infinite;
+                         animation-play-state: var(--drop-state, paused); }
+          @keyframes dr {
+            0% { transform: scale(0); opacity: 1; animation-timing-function: ease-out; }
+            25% { transform: scale(1); opacity: 1; animation-timing-function: ease-in; }
+            85% { transform: translateY(78px) scale(1); opacity: 1; }
+            100% { transform: translateY(84px) scale(0.6); opacity: 0; }
+          }
+          .lemon .rip { fill: none; stroke: var(--citron-peel); stroke-width: 1.5;
+                        transform-box: fill-box; transform-origin: center; opacity: 0;
+                        animation: rp var(--drop-dur, 1.5s) infinite;
+                        animation-play-state: var(--drop-state, paused); }
+          @keyframes rp {
+            0%, 80% { opacity: 0; transform: scale(0.2); }
+            84% { opacity: 0.8; }
+            100% { opacity: 0; transform: scale(1.5); }
           }
           @media (prefers-reduced-motion: reduce) {
-            .citri-juice, .citri-leaf { transition: none; }
-            .citri-drop { animation: none; opacity: 0.6; }
+            .lemon .wv1, .lemon .wv2, .lemon .drop, .lemon .rip { animation: none; }
+            .lemon .level { transition: none; }
           }
           .logs h2 { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
           .logs select, .logs input { font: inherit; font-size: 12px; background: var(--bg);
@@ -130,25 +155,38 @@ module Citri
               </div>
               <div class="wip-body">
                 <div class="citri-col">
-                  <svg viewBox="0 0 133 126" width="130" height="123" fill="none" role="img" aria-label="idle" id="citri-svg">
+                  <svg viewBox="150 70 380 375" role="img" aria-label="idle" id="citri-svg" class="lemon">
                     <defs>
-                      <clipPath id="citri-juice-clip">
-                        <path d="M 6 54 C 3.5 46 10.9 38 20.8 35 C 25.7 27 38.1 22 50.4 22 C 56.6 17 71.4 17 77.5 22 C 89.9 20 102.2 25 109.7 32 C 120.7 37 125.7 47 122 55 C 126.9 62 119.5 72 110.9 77 C 103.5 84 91.1 89 77.5 88 C 68.9 94 52.9 92 45.5 86 C 33.1 86 19.6 79 17.1 71 C 7.2 67 4.8 60 6 54 Z" />
+                      <clipPath id="citron-clip">
+                        <path d="M186 200 C200 190 220 170 245 140 C285 100 395 100 435 140 C460 170 480 190 494 200 C480 210 460 230 435 260 C395 300 285 300 245 260 C220 230 200 210 186 200 Z" />
                       </clipPath>
                     </defs>
-                    <!-- static clip: the juice rect translates inside it, it never spills out -->
-                    <g clip-path="url(#citri-juice-clip)">
-                      <rect x="0" y="17" width="133" height="77" fill="var(--juice)" class="citri-juice" id="juice" />
+                    <path d="M186 200 C200 190 220 170 245 140 C285 100 395 100 435 140 C460 170 480 190 494 200 C480 210 460 230 435 260 C395 300 285 300 245 260 C220 230 200 210 186 200 Z" class="pulp" />
+                    <g clip-path="url(#citron-clip)">
+                      <!-- The level group translates inside the static clip: juice never spills out.
+                           p in [0,1] maps to translateY(300 - 195*p) in this viewBox. -->
+                      <g class="level" id="juice" transform="translate(0,300)">
+                        <path class="wv2 juice-dark" d="M100 4 q20 -8 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 V230 H100 Z" />
+                        <path class="wv1 juice" d="M100 0 q20 -8 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 V230 H100 Z" />
+                      </g>
                     </g>
-                    <path d="M 6 54 C 3.5 46 10.9 38 20.8 35 C 25.7 27 38.1 22 50.4 22 C 56.6 17 71.4 17 77.5 22 C 89.9 20 102.2 25 109.7 32 C 120.7 37 125.7 47 122 55 C 126.9 62 119.5 72 110.9 77 C 103.5 84 91.1 89 77.5 88 C 68.9 94 52.9 92 45.5 86 C 33.1 86 19.6 79 17.1 71 C 7.2 67 4.8 60 6 54 Z"
-                          stroke="currentColor" stroke-opacity="0.25" stroke-width="2" />
-                    <path d="M 62 20 C 56 9 44 4 33 6 C 37 16 49 21 62 20 Z" fill="var(--muted)" class="citri-leaf" id="leaf" />
+                    <path d="M186 200 C200 190 220 170 245 140 C285 100 395 100 435 140 C460 170 480 190 494 200 C480 210 460 230 435 260 C395 300 285 300 245 260 C220 230 200 210 186 200 Z" class="peel" />
+                    <path d="M258 160 C272 142 296 130 322 126" class="shine" />
+                    <path d="M338 112 C338 92 362 82 388 86 C382 106 362 116 338 112 Z" class="leaf" />
+                    <path d="M338 112 C350 104 364 96 380 90" class="vein" />
                     <g id="drops-group" style="--drop-dur: 1.5s; --drop-state: paused;">
-                      <circle class="citri-drop" cx="25" cy="98" r="3" fill="var(--juice)" style="animation-delay: 0s;" />
-                      <circle class="citri-drop" cx="48" cy="98" r="2.5" fill="var(--juice)" style="animation-delay: 0.45s;" />
-                      <circle class="citri-drop" cx="70" cy="98" r="3" fill="var(--juice)" style="animation-delay: 0.9s;" />
-                      <circle class="citri-drop" cx="92" cy="98" r="2.5" fill="var(--juice)" style="animation-delay: 1.3s;" />
-                      <circle class="citri-drop" cx="110" cy="98" r="3" fill="var(--juice)" style="animation-delay: 1.7s;" />
+                      <g transform="translate(305,286)">
+                        <path class="drop" d="M0 0 C5 8 8 12 8 17 A8 8 0 0 1 -8 17 C-8 12 -5 8 0 0 Z" style="animation-delay: 0s;" />
+                      </g>
+                      <ellipse class="rip" cx="305" cy="372" rx="16" ry="3.5" style="animation-delay: 0s;" />
+                      <g transform="translate(345,290)">
+                        <path class="drop" d="M0 0 C5 8 8 12 8 17 A8 8 0 0 1 -8 17 C-8 12 -5 8 0 0 Z" style="animation-delay: 0.8s;" />
+                      </g>
+                      <ellipse class="rip" cx="345" cy="376" rx="16" ry="3.5" style="animation-delay: 0.8s;" />
+                      <g transform="translate(384,284)">
+                        <path class="drop" d="M0 0 C5 8 8 12 8 17 A8 8 0 0 1 -8 17 C-8 12 -5 8 0 0 Z" style="animation-delay: 1.6s;" />
+                      </g>
+                      <ellipse class="rip" cx="384" cy="370" rx="16" ry="3.5" style="animation-delay: 1.6s;" />
                     </g>
                   </svg>
                   <div class="tok"><span id="live-tok">0.0</span> <small>tok/s</small></div>
@@ -298,19 +336,30 @@ module Citri
           return {isReading, isGenerating, readPct, genPct, live};
         }
 
+        // Phase drives the lemon colors: prefill stays juice-yellow, engine-reported
+        // phases (thinking/writing/tool_call) get their own hue, idle goes grey.
+        function juiceColor(phase, isIdle) {
+          if (isIdle) return 'var(--muted)';
+          if (phase === 'thinking') return 'var(--warning)';
+          if (phase === 'writing') return 'var(--success)';
+          if (phase === 'tool_call') return 'var(--danger)';
+          return 'var(--juice)';
+        }
+
         function renderProgress(data) {
           const p = progressOf(data);
           $('panels').hidden = !p;
           if (!p) return;
           const live = p.live;
           const juicePct = p.isReading ? p.readPct : p.isGenerating ? p.genPct : 0;
-          $('juice').style.transform = 'translateY(' + (77 * (1 - juicePct / 100)) + 'px)';
-          $('leaf').setAttribute('fill', p.isReading ? 'var(--info)' : p.isGenerating ? 'var(--success)' : 'var(--muted)');
+          $('juice').setAttribute('transform', 'translate(0,' + (300 - 195 * juicePct / 100) + ')');
+          const svg = $('citri-svg');
+          svg.style.setProperty('--citron-juice', juiceColor(live.phase, !p.isReading && !p.isGenerating));
           $('dot-read').style.background = p.isReading ? 'var(--info)' : 'var(--muted)';
           $('dot-gen').style.background = p.isGenerating ? 'var(--success)' : 'var(--muted)';
           badge($('badge'), live.busy ? 'warning' : 'success', live.busy ? 'busy' : 'idle');
           $('phase').textContent = live.phase ?? live.state;
-          $('citri-svg').setAttribute('aria-label',
+          svg.setAttribute('aria-label',
             (p.isReading ? 'prefill' : p.isGenerating ? 'decode' : 'idle') + ' ' + juicePct + '%, ' + fmt(live.tok_s, 1) + ' tok/s');
           $('live-tok').textContent = fmt(live.tok_s, 1);
           $('prefill-tokens').textContent = (live.prompt_processed ?? 0).toLocaleString() + ' / ' +
@@ -328,7 +377,7 @@ module Citri
           dropTargetDur = mean > 0 ? Math.min(2.5, Math.max(1.0, 300 / mean)) : 1.5;
           const active = dropsEnabled && (p.isReading || p.isGenerating);
           $('drops-group').style.setProperty('--drop-state', active ? 'running' : 'paused');
-          $('drops-group').style.visibility = dropsEnabled && (p.isReading || p.isGenerating) ? 'visible' : 'hidden';
+          $('drops-group').style.visibility = active ? 'visible' : 'hidden';
         }
 
         function renderTotals(data) {

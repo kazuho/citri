@@ -170,6 +170,19 @@ class OpenAITest < Minitest::Test
     end
   end
 
+  def test_monitor_page_renders_lemon_progress
+    app = Citri::Server.app(Engine.new, nil)
+    status, headers, body = app.call(Rack::MockRequest.env_for('/monitor'))
+    html = +''
+    body.each { |part| html << part }
+    assert_equal 200, status
+    assert_equal 'text/html', headers['content-type']
+    assert_includes html, 'citron-clip'
+    assert_includes html, '--citron-juice'
+    assert_includes html, '300 - 195'
+    assert_includes html, 'drops-group'
+  end
+
   def test_local_client_reads_streamed_and_buffered_replies
     engine = Engine.new(pieces: %w[he llo])
     client = Citri::LocalClient.new(engine)
