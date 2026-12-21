@@ -258,13 +258,18 @@ module Citri
         const trunc = (s, n = 16) => (s === null || s === undefined || s === '') ? '\u2014'
           : (s.length > n ? s.slice(0, n) + '\u2026' : s);
 
-        // requests are newest-first; the previous request with the same cache_key is the next one in the list.
-        // A cached=0 with a warm same-key predecessor means the prompt prefix diverged; otherwise it is a new session/key.
-        function coldCause(r, requests) {
+        // requests are newest-first; idx is the position in that list.
+        // Keyless clients (no prompt_cache_key, no conversation id) reuse the live session via
+        // pure prefix matching, so compare against the time-previous request (idx+1).
+        // A cached=0 with a warm predecessor means the prompt prefix diverged; otherwise cold start.
+        function coldCause(r, requests, idx) {
           if (r.cached_tokens > 0) return '';
-          const prev = requests.find((p) => p.id !== r.id && p.cache_key === r.cache_key && p.cache_key !== null);
+          if (r.cache_key === null) {
+            const prev = requests[idx + 1];
+            return (prev && prev.cached_tokens > 0) ? 'prefix diverged' : 'cold start';
+          }
+          const prev = requests.find((p) => p.id !== r.id && p.cache_key === r.cache_key);
           if (prev && prev.cached_tokens > 0) return 'prefix diverged';
-          if (r.cache_key === null) return 'no key';
           return 'key changed';
         }
 
@@ -379,7 +384,7 @@ module Citri
           const requests = (data.requests || []).slice(0, 100);
           const tbody = $('requests');
           tbody.textContent = '';
-          requests.forEach((r) => {
+            requests.forEach((r, idx) => {
             const row = document.createElement('tr');
             const cells = [];
             for (let i = 0; i < 11; i += 1) {
@@ -409,7 +414,7 @@ module Citri
               zero.textContent = r.cached_tokens;
               const cause = document.createElement('span');
               cause.className = 'cause';
-              cause.textContent = coldCause(r, requests);
+              cause.textContent = coldCause(r, requests, idx);
               cells[6].append(zero, cause);
             } else {
               cells[6].textContent = r.cached_tokens;
