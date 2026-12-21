@@ -296,4 +296,48 @@ class PromptCacheTest < Minitest::Test
       end
     end
   end
+
+  def test_resident_bytes_counts_ram_and_excludes_spilled_content_in_file_mode
+    c = cache(storage: :ram, sessions: 2)
+    assert_equal 0, c.resident_bytes
+    assert_equal 0, warm(c,'a',[1,2,3])
+    # Prefill wrote 2 tokens (16 bytes of KV) plus one checkpoint state (16 bytes).
+    assert_equal 32, c.resident_bytes
+    warm(c,'b',[4,5,6]) # Parks 'a': its KV, state and checkpoints stay in RAM.
+    # Live KV 16 + live checkpoint 16 + parked 'a' (kv 16 + state 16 + tokens 16).
+    assert_equal 80, c.resident_bytes
+    c.drop_all
+    assert_equal 0, c.resident_bytes
+    c.close
+  end
+
+  def test_resident_bytes_file_mode_excludes_spilled_kv_state_and_checkpoints
+    c = cache(sessions: 2) # File storage by default.
+    warm(c,'a',[1,2,3])
+    warm(c,'b',[4,5,6]) # Parks 'a' into a SpillFile.
+    entry = c.instance_variable_get(:@parked).first
+    refute_kind_of Array, entry.kv # Spilled KV lives in a File, not in RAM.
+    # Live KV (2 tokens * 8) plus the parked token table only (2*8); the parked
+    # KV, state and checkpoints live in the spill files and are not resident.
+    assert_equal 32, c.resident_bytes
+    c.close
+  end
+
+  def test_drop_all_closes_parked_spills_and_allows_a_fresh_generate
+    c = cache(sessions: 2)
+    warm(c,'a',[1,2,3])
+    warm(c,'b',[4,5,6]) # Parks 'a'.
+    parked = c.instance_variable_get(:@parked)
+    kv = parked.first.kv
+    refute_kind_of Array, kv
+    c.drop_all
+    assert kv.closed?
+    assert_empty parked
+    assert_nil c.instance_variable_get(:@target)
+    assert_empty c.instance_variable_get(:@checkpoints)
+    c.drop_all # Idempotent: no double close, no error.
+    # The next generate goes through bind again and rebuilds from scratch.
+    assert_equal 0, warm(c,'z',[7,8,9])
+    c.close
+  end
 end

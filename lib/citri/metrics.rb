@@ -11,7 +11,8 @@ module Citri
       @lock = Mutex.new
       @history = []
       @totals = {requests: 0, prompt_tokens: 0, cached_tokens: 0, output_tokens: 0,
-                 prompt_ms: 0.0, decode_ms: 0.0, drafts_offered: 0, drafts_accepted: 0}
+                 prompt_ms: 0.0, decode_ms: 0.0, drafts_offered: 0, drafts_accepted: 0,
+                 requests_rejected: 0}
       @live = {state: 'idle', busy: false, elapsed_s: 0.0, prompt_tokens: 0, generated: 0, tok_s: 0.0}
       @started_at = nil
     end
@@ -97,6 +98,7 @@ module Citri
         @totals[:decode_ms] += decode_ms.to_f
         @totals[:drafts_offered] += drafts_offered
         @totals[:drafts_accepted] += drafts_accepted
+        @totals[:requests_rejected] += 1 if finish == 'rejected'
         @history << {id: id, time: time, duration_s: duration_s, finish: finish,
                      prompt_tokens: prompt_tokens, cached_tokens: cached_tokens,
                      output_tokens: output_tokens, prompt_ms: prompt_ms, decode_ms: decode_ms,
@@ -145,6 +147,7 @@ module Citri
         add_gauge(lines, 'llamacpp:predicted_tokens_seconds', 'Average generation throughput in tokens/s', decode_tok_s)
         add_gauge(lines, 'llamacpp:requests_processing', 'Requests running', busy ? 1 : 0)
         add_counter(lines, 'citri:requests_total', 'Requests finished', totals[:requests])
+        add_counter(lines, 'citri:requests_rejected_total', 'Requests rejected', totals[:requests_rejected])
         add_counter(lines, 'citri:drafts_offered_total', 'Speculative draft tokens offered', totals[:drafts_offered])
         add_counter(lines, 'citri:drafts_accepted_total', 'Speculative draft tokens accepted', totals[:drafts_accepted])
         add_gauge(lines, 'citri:model_loaded', '1 while the model is loaded', 1)

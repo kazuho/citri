@@ -15,7 +15,8 @@ class MetricsTest < Minitest::Test
     record(m)
     snapshot = m.snapshot
     assert_equal({requests: 1, prompt_tokens: 10, cached_tokens: 4, output_tokens: 2,
-                  prompt_ms: 1000.0, decode_ms: 500.0, drafts_offered: 0, drafts_accepted: 0},
+                  prompt_ms: 1000.0, decode_ms: 500.0, drafts_offered: 0, drafts_accepted: 0,
+                  requests_rejected: 0},
                  snapshot[:totals])
     assert_equal 1, snapshot[:requests_kept]
     expected_keys = %i[id time duration_s finish prompt_tokens cached_tokens output_tokens
@@ -212,7 +213,7 @@ class MetricsTest < Minitest::Test
     m = Citri::Metrics.new
     record(m)
     text = m.prometheus
-    assert_equal 10, text.scan(/^# TYPE /).size
+    assert_equal 11, text.scan(/^# TYPE /).size
     {
       'llamacpp:prompt_tokens_total' => '6',
       'llamacpp:prompt_tokens_cached_total' => '4',
@@ -221,6 +222,7 @@ class MetricsTest < Minitest::Test
       'llamacpp:predicted_tokens_seconds' => '4.0',
       'llamacpp:requests_processing' => '0',
       'citri:requests_total' => '1',
+      'citri:requests_rejected_total' => '0',
       'citri:drafts_offered_total' => '0',
       'citri:drafts_accepted_total' => '0',
       'citri:model_loaded' => '1'
@@ -235,5 +237,19 @@ class MetricsTest < Minitest::Test
     m = Citri::Metrics.new
     m.begin_generation(1)
     assert_includes m.prometheus, "llamacpp:requests_processing 1\n"
+  end
+
+  def test_record_counts_rejected_requests_separately
+    m = Citri::Metrics.new
+    record(m, finish: 'rejected', prompt_tokens: 0, cached_tokens: 0, output_tokens: 0,
+           prompt_ms: 0.0, decode_ms: 0.0, decode_tok_s: 0.0, error_message: 'memory')
+    snapshot = m.snapshot
+    assert_equal 1, snapshot[:totals][:requests_rejected]
+    assert_equal 0, snapshot[:totals][:prompt_tokens] # Rejected requests carry no tokens.
+    assert_equal({'rejected' => 1}, snapshot[:finish_counts])
+    text = m.prometheus
+    assert_includes text, "# HELP citri:requests_rejected_total Requests rejected"
+    assert_includes text, "# TYPE citri:requests_rejected_total counter"
+    assert_includes text, "citri:requests_rejected_total 1\n"
   end
 end

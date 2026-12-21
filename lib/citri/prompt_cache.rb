@@ -138,6 +138,30 @@ module Citri
       raise
     end
 
+    # Resident memory in bytes: the live target KV is always counted; in RAM
+    # mode the checkpoint states and the parked entries are added, while in
+    # file mode only the parked token tables stay in RAM (KV, state and
+    # checkpoints live in the spill files).
+    def resident_bytes
+      bytes = @target ? @target.kv_bytes(@target.tokens.size) : 0
+      if @file_backed
+        bytes += @parked.sum { |entry| entry.tokens.size * 8 }
+      else
+        bytes += @checkpoints.size * state_bytes + @parked.sum(&:bytes)
+      end
+      bytes
+    end
+
+    # Drop every parked entry (closing its spill file and releasing its
+    # slots) and the live graph. @spill stays open for the next snapshots.
+    # Idempotent; the next generate rebinds through bind.
+    def drop_all
+      @parked.each { |entry| discard(entry) }
+      @parked.clear
+      release_graph
+      nil
+    end
+
     private
 
     def prepare_sampling(sampling, _ids) = sampling
