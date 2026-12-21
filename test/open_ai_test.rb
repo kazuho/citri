@@ -209,6 +209,11 @@ class OpenAITest < Minitest::Test
     assert_includes html, 'id="live-tok"'
     # Badge shows the current phase, not busy/idle.
     assert_includes html, "badge($('badge'), live.busy ? 'warning' : 'success', live.phase ?? live.state);"
+    # Active park shown live after the badge; empty when idle or keyed.
+    assert_includes html, 'id="park"'
+    assert_includes html, "'park #' + live.park"
+    # The slot vocabulary is gone from user-facing text.
+    refute_includes html, 'slot #'
     # Active-phase row highlight.
     assert_includes html, '.wip-row.active'
     assert_includes html, "classList.toggle('active', p.isReading)"

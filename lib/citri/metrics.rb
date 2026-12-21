@@ -43,6 +43,14 @@ module Citri
       nil
     end
 
+    # The PromptCache park the running request belongs to; /monitor shows it
+    # live in the Work in progress card. progress/token merge and keep the key;
+    # end_generation drops it again (no park while idle).
+    def park_session(id)
+      @lock.synchronize { @live = @live.merge(park: id) }
+      nil
+    end
+
     def token(predicted_n, phase = nil)
       @lock.synchronize do
         elapsed = if @started_at

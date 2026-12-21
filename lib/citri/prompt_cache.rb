@@ -76,7 +76,7 @@ module Citri
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = 8192
-    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :slot)
+    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :park)
     attr_reader :cached_tokens
 
     def initialize(capacity, sessions: 4, ram_mib: 1024, storage: :ram)
@@ -85,9 +85,9 @@ module Citri
       @file_backed = storage == :file
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
-      # Passive observability id for keyless sessions: slot 0 is the initial
+      # Passive observability id for keyless sessions: park 0 is the initial
       # identity; each later one gets the next integer, carried through park/resume.
-      @next_slot, @slot = 0, 0
+      @next_park, @park = 0, 0
       @checkpoints = {}
       @capacity = capacity
     end
@@ -110,11 +110,11 @@ module Citri
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
       # A keyless request starting from position 0 is a new session identity:
-      # it gets the next slot id. Continuations and resumes keep the current one.
+      # it gets the next park id. Continuations and resumes keep the current one.
       if key.nil? && position.zero?
-        @slot, @next_slot = @next_slot, @next_slot + 1
+        @park, @next_park = @next_park, @next_park + 1
       end
-      timings&.cache_session = key.nil? ? @slot : nil
+      timings&.cache_session = key.nil? ? @park : nil
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
@@ -222,7 +222,7 @@ module Citri
 
     def resume(entry,position)
       park unless entry.key && entry.key == @key
-      @slot = entry.slot if entry.slot
+      @park = entry.park if entry.park
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
       restore(position, position == entry.tokens.size ? entry.state : entry.checkpoints.fetch(position))
@@ -277,7 +277,7 @@ module Citri
         kv.close if @file_backed
         raise
       end
-      @parked << Parked.new(@key,tokens.dup,kv,state,points,bytes,@key.nil? ? @slot : nil)
+      @parked << Parked.new(@key,tokens.dup,kv,state,points,bytes,@key.nil? ? @park : nil)
     end
 
     # The gap between neighboring checkpoints may grow with their distance from

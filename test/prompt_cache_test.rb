@@ -172,33 +172,33 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  # Slot ids are passive observability for keyless sessions: each new identity
+  # Park ids are passive observability for keyless sessions: each new identity
   # gets the next integer, and the id survives park/resume of the same session.
-  def test_keyless_sessions_carry_stable_slot_ids_across_park_and_resume
+  def test_keyless_sessions_carry_stable_park_ids_across_park_and_resume
     each_storage do |storage|
       c = cache(storage: storage)
       assert_equal 0,warm(c,nil,[1,2,3])
-      assert_equal 0,c.instance_variable_get(:@slot)
-      assert_equal 2,warm(c,nil,[1,2,3,4]) # Continuation keeps the slot.
-      assert_equal 0,c.instance_variable_get(:@slot)
+      assert_equal 0,c.instance_variable_get(:@park)
+      assert_equal 2,warm(c,nil,[1,2,3,4]) # Continuation keeps the park.
+      assert_equal 0,c.instance_variable_get(:@park)
       assert_equal 0,warm(c,nil,[5,6,7]) # New identity; parks the first session.
-      assert_equal 1,c.instance_variable_get(:@slot)
+      assert_equal 1,c.instance_variable_get(:@park)
       assert_equal 3,warm(c,nil,[1,2,3,9]) # Resumes the parked session.
-      assert_equal 0,c.instance_variable_get(:@slot)
-      assert_equal [1],c.instance_variable_get(:@parked).map(&:slot)
+      assert_equal 0,c.instance_variable_get(:@park)
+      assert_equal [1],c.instance_variable_get(:@parked).map(&:park)
       c
     end
   end
 
-  def test_keyed_sessions_do_not_get_slot_ids
+  def test_keyed_sessions_do_not_get_park_ids
     c = cache
     assert_equal 0,warm(c,'a',[1,2,3])
     assert_equal 0,warm(c,'b',[4,5,6]) # Parks 'a'
-    assert_equal [nil],c.instance_variable_get(:@parked).map(&:slot)
+    assert_equal [nil],c.instance_variable_get(:@parked).map(&:park)
     c.close
   end
 
-  def test_generate_reports_the_slot_on_timings_for_keyless_requests_only
+  def test_generate_reports_the_park_on_timings_for_keyless_requests_only
     timing = Struct.new(:cache_session) do
       def start_prompt(*); end
       def advance_prompt(*); end

@@ -58,7 +58,7 @@ The `engine` envelope is mandatory — the monitor page reads
 `engine.model` and `engine.max_context`.
 
 Each entry in `requests` carries `cache_session` (integer or null): the PromptCache
-slot the request used, so keyless requests (no key, no conversation id) stay
+park the request used, so keyless requests (no key, no conversation id) stay
 traceable in /monitor. Engines do not set it — the core records it from the
 `Timings#cache_session` that `PromptCache#generate` fills; null when the engine
 never reports one.

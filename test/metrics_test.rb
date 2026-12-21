@@ -192,6 +192,22 @@ class MetricsTest < Minitest::Test
     assert_equal 7, m.snapshot[:live][:prompt_tokens]
   end
 
+  def test_live_park_is_exposed_and_dropped_when_idle
+    m = Citri::Metrics.new
+    assert_nil m.snapshot[:live][:park]
+    m.begin_generation(7, 512)
+    assert_nil m.snapshot[:live][:park]
+    m.park_session(2)
+    assert_equal 2, m.snapshot[:live][:park]
+    # progress and token merge, so they keep the park key.
+    m.progress(3, 7)
+    assert_equal 2, m.snapshot[:live][:park]
+    m.token(1, 'thinking')
+    assert_equal 2, m.snapshot[:live][:park]
+    m.end_generation
+    assert_nil m.snapshot[:live][:park]
+  end
+
   def test_prometheus_text
     m = Citri::Metrics.new
     record(m)

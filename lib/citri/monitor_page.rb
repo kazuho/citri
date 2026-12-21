@@ -196,6 +196,7 @@ module Citri
                   <div class="wip-row">
                     <div class="tok"><span id="live-tok">0.0</span> <small>tok/s</small></div>
                     <span aria-live="polite"><span class="badge success" id="badge">idle</span></span>
+                    <span class="muted" id="park"></span>
                   </div>
                   <div class="wip-row" id="row-prefill">
                     <span class="num phase-fade" id="prefill-tokens">0 / 0 tokens</span>
@@ -323,7 +324,7 @@ module Citri
         // requests are newest-first; idx is the position in that list.
         // Keyless clients (no prompt_cache_key, no conversation id) reuse the live session via
         // pure prefix matching, so compare against the time-previous request that used the
-        // same cache session (cache_session is the PromptCache slot id).
+        // same cache session (cache_session is the PromptCache park id).
         // A cached=0 with a warm predecessor means the prompt prefix diverged; otherwise cold start.
         function coldCause(r, requests, idx) {
           if (r.cached_tokens > 0) return '';
@@ -383,6 +384,7 @@ module Citri
           $('row-prefill').classList.toggle('active', p.isReading);
           $('row-decode').classList.toggle('active', p.isGenerating);
           badge($('badge'), live.busy ? 'warning' : 'success', live.phase ?? live.state);
+          $('park').textContent = (live.park == null || live.park === undefined) ? '' : 'park #' + live.park;
           svg.setAttribute('aria-label',
             (p.isReading ? 'prefill' : p.isGenerating ? 'decode' : 'idle') + ' ' + juicePct + '%, ' + fmt(live.tok_s, 1) + ' tok/s');
           $('live-tok').textContent = fmt(live.tok_s, 1);
@@ -500,9 +502,9 @@ module Citri
             conv.textContent = trunc(r.conversation_id);
             cells[1].append(conv);
             const key = document.createElement('code');
-            key.title = r.cache_key || (r.cache_session != null ? 'slot #' + r.cache_session : '');
+            key.title = r.cache_key || (r.cache_session != null ? 'park #' + r.cache_session : '');
             key.textContent = r.cache_key === null && r.cache_session != null
-              ? 'slot #' + r.cache_session : trunc(r.cache_key);
+              ? 'park #' + r.cache_session : trunc(r.cache_key);
             cells[2].append(key);
             cells[3].textContent = timeLabel(r.time);
             badge(cells[4], finishVariant(r.finish), r.finish);

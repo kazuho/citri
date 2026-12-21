@@ -48,7 +48,7 @@ module Citri
         report_progress
       end
 
-      # Set by PromptCache#generate to the cache slot the request used;
+      # Set by PromptCache#generate to the cache park the request used;
       # recorded into /metrics history so keyless requests stay traceable.
       attr_accessor :cache_session
 
@@ -252,6 +252,9 @@ module Citri
             timings.on_progress = ->(fields) do
               previous_on_progress&.call(fields)
               @metrics.progress(fields[:processed], fields[:total])
+              # PromptCache#generate fills cache_session before start_prompt,
+              # so it is already known at the first progress callback.
+              @metrics.park_session(timings.cache_session) if timings.cache_session
             end
             reason, cached = complete(prepared, request, limit, timings, &collect)
             stats = timings.to_h
