@@ -199,7 +199,7 @@ module Citri
     def self.available_memory_bytes
       line = File.read('/proc/meminfo')[/MemAvailable:\s+(\d+)\s+kB/, 1]
       line && line.to_i * 1024
-    rescue Errno::ENOENT, Errno::EACCES
+    rescue SystemCallError
       nil
     end
 
@@ -415,7 +415,8 @@ module Citri
       available = Citri::OpenAI.available_memory_bytes
       return nil unless available
       cache = memory_cache
-      resident = cache.respond_to?(:resident_bytes) ? cache.resident_bytes : 0
+      # Generation may be mutating the cache on another thread; read under SLOT.
+      resident = SLOT.synchronize { cache.respond_to?(:resident_bytes) ? cache.resident_bytes : 0 }
       floor_bytes = floor * 1024**2
       if available < floor_bytes
         reason = "#{available / 1024**2} MiB available < #{floor} MiB floor"
@@ -425,7 +426,11 @@ module Citri
         return nil
       end
       warn "citri: memory guard: #{reason}; dropping cache"
-      SLOT.synchronize { cache.drop_all } if cache.respond_to?(:drop_all)
+      begin
+        SLOT.synchronize { cache.drop_all } if cache.respond_to?(:drop_all)
+      rescue StandardError => e
+        warn "citri: memory guard: drop failed: #{e.class}"
+      end
       reason
     end
   end

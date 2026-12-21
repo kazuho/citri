@@ -58,9 +58,14 @@ class OpenAITest < Minitest::Test
   # Stand-in for the engine's prompt cache for the memory guard: how much RAM
   # it holds resident and how many times drop_all was called.
   class FakeCache
-    attr_reader :resident_bytes, :drops
+    attr_reader :drops, :resident_under_lock
     def initialize(resident_bytes, drops = 0)
       @resident_bytes, @drops = resident_bytes, drops
+      @resident_under_lock = nil
+    end
+    def resident_bytes
+      @resident_under_lock = Citri::OpenAI::SLOT.owned?
+      @resident_bytes
     end
     def drop_all
       @drops += 1
@@ -475,6 +480,7 @@ class OpenAITest < Minitest::Test
     assert_equal 1, engine.memory_cache.drops
     assert_equal 0, engine.prepares
     assert engine.requests.empty?
+    assert engine.memory_cache.resident_under_lock, 'resident_bytes must be read under SLOT'
     snapshot = JSON.parse(get(engine, '/metrics')[2].join)
     assert_equal 'rejected', snapshot['requests'].first['finish']
     assert_equal 1, snapshot['totals']['requests_rejected']
@@ -494,6 +500,7 @@ class OpenAITest < Minitest::Test
     assert_equal 'memory_guard', error['code']
     assert_match(/headroom/i, error['message'])
     assert_equal 1, engine.memory_cache.drops
+    assert engine.memory_cache.resident_under_lock, 'resident_bytes must be read under SLOT'
   end
 
   def test_memory_guard_allows_when_enough_memory
@@ -506,6 +513,31 @@ class OpenAITest < Minitest::Test
     assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'text')
     assert_equal 0, engine.memory_cache.drops
     assert_equal 1, engine.prepares
+  end
+
+  def test_memory_guard_allows_without_cache_under_tight_headroom
+    engine = Engine.new(pieces: %w[a])
+    engine.memory_cache = nil
+    stub_memory_floor 2048
+    stub_available_memory 2100 * MIB
+    status, _, body = quiet { post(engine, '/v1/completions', prompt: 'x') }
+    assert_equal 200, status
+    assert_equal 'a', JSON.parse(body).dig('choices', 0, 'text')
+    assert_equal 1, engine.prepares
+  end
+
+  def test_memory_guard_refuses_even_when_drop_all_raises
+    engine = Engine.new(pieces: %w[a])
+    cache = FakeCache.new(0)
+    cache.define_singleton_method(:drop_all) { raise 'boom' }
+    engine.memory_cache = cache
+    stub_memory_floor 2048
+    stub_available_memory 1024 * MIB
+    status, _, body = quiet { post(engine, '/v1/completions', prompt: 'x') }
+    assert_equal 503, status
+    error = JSON.parse(body).fetch('error')
+    assert_equal 'memory_guard', error['code']
+    assert_match(/memory too low/i, error['message'])
   end
 
   def test_memory_guard_disabled_when_floor_zero

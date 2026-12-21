@@ -156,8 +156,11 @@ module Citri
     # slots) and the live graph. @spill stays open for the next snapshots.
     # Idempotent; the next generate rebinds through bind.
     def drop_all
-      @parked.each { |entry| discard(entry) }
+      # Empty @parked before discarding: a discard raising mid-way must still
+      # leave it empty so an already-closed entry can never be resumed.
+      parked = @parked.dup
       @parked.clear
+      parked.each { |entry| discard(entry) }
       release_graph
       nil
     end
