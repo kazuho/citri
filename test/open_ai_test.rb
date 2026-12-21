@@ -218,6 +218,15 @@ class OpenAITest < Minitest::Test
     assert_includes html, '.wip-row.active'
     assert_includes html, "classList.toggle('active', p.isReading)"
     assert_includes html, "classList.toggle('active', p.isGenerating)"
+    # Juice drops run at a fixed 1.5s speed; the dynamic duration system is gone.
+    refute_includes html, 'dropDur'
+    refute_includes html, 'dropTargetDur'
+    refute_includes html, '300 / mean'
+    assert_includes html, 'animation: dr 1.5s infinite;'
+    assert_includes html, 'animation: rp 1.5s infinite;'
+    # Counter tweening and pause/resume stay.
+    assert_includes html, 'tweenNum'
+    assert_includes html, "'--drop-state', active ? 'running' : 'paused'"
   end
 
   def test_local_client_reads_streamed_and_buffered_replies

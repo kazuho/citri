@@ -89,7 +89,7 @@ module Citri
           @keyframes wv { to { transform: translateX(-80px); } }
           .lemon .drop { fill: var(--citron-juice); stroke: var(--citron-peel); stroke-width: 1;
                          transform-origin: 0 0; transform: scale(0);
-                         animation: dr var(--drop-dur, 1.5s) infinite;
+                         animation: dr 1.5s infinite;
                          animation-play-state: var(--drop-state, paused); }
           @keyframes dr {
             0% { transform: scale(0); opacity: 1; animation-timing-function: ease-out; }
@@ -99,7 +99,7 @@ module Citri
           }
           .lemon .rip { fill: none; stroke: var(--citron-peel); stroke-width: 1.5;
                         transform-box: fill-box; transform-origin: center; opacity: 0;
-                        animation: rp var(--drop-dur, 1.5s) infinite;
+                        animation: rp 1.5s infinite;
                         animation-play-state: var(--drop-state, paused); }
           @keyframes rp {
             0%, 80% { opacity: 0; transform: scale(0.2); }
@@ -176,7 +176,7 @@ module Citri
                     <path d="M258 160 C272 142 296 130 322 126" class="shine" />
                     <path d="M338 112 C338 92 362 82 388 86 C382 106 362 116 338 112 Z" class="leaf" />
                     <path d="M338 112 C350 104 364 96 380 90" class="vein" />
-                    <g id="drops-group" style="--drop-dur: 1.5s; --drop-state: paused;">
+                    <g id="drops-group" style="--drop-state: paused;">
                       <g transform="translate(305,286)">
                         <path class="drop" d="M0 0 C5 8 8 12 8 17 A8 8 0 0 1 -8 17 C-8 12 -5 8 0 0 Z" style="animation-delay: 0s;" />
                       </g>
@@ -255,8 +255,6 @@ module Citri
         const DROPS_KEY = 'citri-monitor.drops.enabled';
         let lastData = null;
         let lastUpdated = '';
-        let dropDur = 1.5;
-        let dropTargetDur = 1.5;
 
         function applyTheme(theme) {
           document.documentElement.dataset.theme = theme;
@@ -275,13 +273,6 @@ module Citri
           localStorage.setItem(DROPS_KEY, dropsEnabled ? 'true' : 'false');
           renderProgress(lastData);
         });
-
-        // Lerp the displayed drop duration toward the target so poll jumps stay smooth.
-        (function tick() {
-          dropDur += (dropTargetDur - dropDur) * 0.2;
-          $('drops-group').style.setProperty('--drop-dur', dropDur.toFixed(3) + 's');
-          requestAnimationFrame(tick);
-        })();
 
         const fmt = (n, digits = 1) => (n === null || n === undefined || !isFinite(n))
           ? '\u2014' : Number(n).toFixed(digits);
@@ -421,11 +412,6 @@ module Citri
           $('decode-pct').textContent = p.genPct + '%';
           $('context-tokens').textContent = (live.prompt_tokens ?? 0).toLocaleString() + ' / ' +
             ((data.engine && data.engine.max_context) || 0).toLocaleString() + ' context';
-          // Drop speed follows the phase mean (stable), not the live tok/s (jumps).
-          const stats = data.stats || {};
-          const mean = p.isReading ? (stats.prompt_tok_s && stats.prompt_tok_s.mean) || 0
-            : p.isGenerating ? (stats.decode_tok_s && stats.decode_tok_s.mean) || 0 : 0;
-          dropTargetDur = mean > 0 ? Math.min(2.5, Math.max(1.0, 300 / mean)) : 1.5;
           const active = dropsEnabled && (p.isReading || p.isGenerating);
           $('drops-group').style.setProperty('--drop-state', active ? 'running' : 'paused');
           $('drops-group').style.visibility = active ? 'visible' : 'hidden';
