@@ -263,6 +263,8 @@ class OpenAITest < Minitest::Test
     assert_equal 3, snapshot['requests'].size
     snapshot = JSON.parse(get(engine, '/metrics?limit=-1')[2].join)
     assert_equal 3, snapshot['requests'].size
+    snapshot = JSON.parse(get(engine, '/metrics?limit=0')[2].join)
+    assert_equal [3, 3], [snapshot['requests'].size, snapshot['requests_kept']]
   end
 
   def test_metrics_records_streamed_completion
