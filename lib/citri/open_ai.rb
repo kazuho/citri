@@ -70,6 +70,11 @@ module Citri
         @on_token&.call(@predicted_n, phase)
       end
 
+      def record_drafts(offered, accepted)
+        @drafts_offered = (@drafts_offered || 0) + offered
+        @drafts_accepted = (@drafts_accepted || 0) + accepted
+      end
+
       def to_h
         prompt_ms = @prompt_n.positive? ? @decode_start - @start : 0.0
         steps = [@predicted_n - 1, 0].max
@@ -79,7 +84,8 @@ module Citri
          prompt_per_second: prompt_ms.positive? ? 1000 * @prompt_n / prompt_ms : 0.0,
          predicted_n: @predicted_n, predicted_ms: decode_ms,
          predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
-         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0}
+         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0,
+          drafts_offered: @drafts_offered || 0, drafts_accepted: @drafts_accepted || 0}
       end
 
       private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
@@ -271,7 +277,8 @@ module Citri
                             decode_ms: stats ? stats[:predicted_ms] : 0.0,
                             decode_tok_s: stats ? stats[:predicted_per_second].round(1) : 0.0,
                             cache_key: request.cache_key, conversation_id: conversation_id,
-                            drafts_offered: 0, drafts_accepted: 0,
+                            drafts_offered: stats&.fetch(:drafts_offered, 0) || 0,
+                            drafts_accepted: stats&.fetch(:drafts_accepted, 0) || 0,
                             error_message: disconnect_flag[:disconnected] ? nil : error_message)
           end
         end

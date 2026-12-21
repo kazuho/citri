@@ -13,10 +13,11 @@ class OpenAITest < Minitest::Test
     include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
     attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
-    attr_accessor :pieces, :failure, :failure_after
+    attr_accessor :pieces, :failure, :failure_after, :drafts
 
-    def initialize(pieces: [], seed: nil, max_output_tokens: nil)
+    def initialize(pieces: [], seed: nil, max_output_tokens: nil, drafts: nil)
       @model_id, @context_size, @pieces, @default_seed, @max_output_tokens = 'fake', 16, pieces, seed, max_output_tokens
+      @drafts = drafts
       @requests = []
     end
 
@@ -44,6 +45,7 @@ class OpenAITest < Minitest::Test
         output.finish
         timings.predicted_n == limit ? 'length' : 'stop'
       end
+      timings.record_drafts(*@drafts) if @drafts
       [reason, 0]
     end
 
@@ -248,6 +250,7 @@ class OpenAITest < Minitest::Test
     assert_equal 'error', entry['finish']
     assert_operator entry['error_message'].length, :<=, 200
     refute_includes entry['error_message'], 'secretoutput'
+    assert_equal [0, 0], entry.values_at('drafts_offered', 'drafts_accepted')
   end
 
   def test_metrics_limit_caps_requests_but_requests_kept_is_full
@@ -281,6 +284,40 @@ class OpenAITest < Minitest::Test
     timings.record_token
     assert_equal [[1, 'decode'], [2, nil]], seen
     assert_equal 2, timings.predicted_n
+  end
+
+  def test_timings_record_drafts_accumulates_and_defaults_to_zero
+    timings = Citri::OpenAI::Timings.new
+    timings.start_prompt(0, 0)
+    assert_equal [0, 0], timings.to_h.values_at(:drafts_offered, :drafts_accepted)
+    timings.record_drafts(3, 2)
+    timings.record_drafts(1, 1)
+    assert_equal [4, 3], timings.to_h.values_at(:drafts_offered, :drafts_accepted)
+  end
+
+  def test_completion_reports_draft_counters_in_response_and_metrics
+    engine = Engine.new(pieces: %w[a b], drafts: [3, 2])
+    _, _, body = quiet { post(engine, '/v1/completions', prompt: 'x') }
+    assert_equal [3, 2], JSON.parse(body).dig('timings').values_at('drafts_offered', 'drafts_accepted')
+    snapshot = JSON.parse(get(engine, '/metrics')[2].join)
+    assert_equal [3, 2], snapshot['totals'].values_at('drafts_offered', 'drafts_accepted')
+    assert_equal [3, 2], snapshot['requests'].first.values_at('drafts_offered', 'drafts_accepted')
+    assert_includes get(engine, '/metrics/prometheus')[2].join, 'citri:drafts_offered_total 3'
+    assert_includes get(engine, '/metrics/prometheus')[2].join, 'citri:drafts_accepted_total 2'
+  end
+
+  def test_stream_reports_draft_counters_in_final_chunks
+    engine = Engine.new(pieces: %w[a b], drafts: [3, 2])
+    _, _, body = quiet do
+      post(engine, '/v1/completions', prompt: 'x', stream: true, timings_per_token: true,
+           stream_options: {include_usage: true})
+    end
+    frames = body.split("\n\n").map { |line| line.delete_prefix('data: ') }
+    assert_equal '[DONE]', frames.pop
+    frames.map! { |f| JSON.parse(f) }
+    final = frames.find { |f| f.dig('choices', 0, 'finish_reason') }
+    assert_equal [3, 2], final['timings'].values_at('drafts_offered', 'drafts_accepted')
+    assert_equal [3, 2], frames.last['timings'].values_at('drafts_offered', 'drafts_accepted')
   end
 
   def test_metrics_records_disconnect
