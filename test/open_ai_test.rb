@@ -181,6 +181,9 @@ class OpenAITest < Minitest::Test
     assert_includes html, '--citron-juice'
     assert_includes html, '300 - 195'
     assert_includes html, 'drops-group'
+    # Both theme blocks must define --juice (the lemon uses it in dark and light).
+    assert_includes html, '--warning: #ffb347; --juice: oklch(0.82 0.17 95);'
+    assert_includes html, '--warning: #b06e00; --juice: oklch(0.72 0.16 95);'
   end
 
   def test_local_client_reads_streamed_and_buffered_replies

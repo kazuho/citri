@@ -20,7 +20,7 @@ module Citri
           html[data-theme="light"] {
             --bg: #f7f8fa; --fg: #1a1d23; --muted: #5f6670; --card: #ffffff;
             --border: #d8dce3; --info: #2461d9; --success: #1e7e4d; --danger: #c0392b;
-            --warning: #b06e00;
+            --warning: #b06e00; --juice: oklch(0.72 0.16 95);
           }
           * { box-sizing: border-box; }
           body { margin: 0; background: var(--bg); color: var(--fg);
