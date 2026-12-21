@@ -217,7 +217,9 @@ class OpenAITest < Minitest::Test
 
     status, headers, body = get(engine, '/monitor')
     assert_equal [200, 'text/html'], [status, headers['content-type']]
-    assert_includes body.join, 'metrics?all_requests=true'
+    assert_includes body.join, 'Citri Monitor'
+    assert_includes body.join, "fetch('/metrics?all_requests=true')"
+    refute_includes body.join, 'Citron'
   end
 
   def test_metrics_records_successful_completion
