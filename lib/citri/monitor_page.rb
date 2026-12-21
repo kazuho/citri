@@ -61,6 +61,8 @@ module Citri
           .wip-row.muted { color: var(--muted); }
           .wip-row.active { font-weight: 700; }
           .num { font-variant-numeric: tabular-nums; }
+          .phase-fade { transition: opacity 0.2s ease; }
+          .phase-fade.fading { opacity: 0; }
           .fg-info { color: var(--info); font-weight: 600; }
           .fg-success { color: var(--success); font-weight: 600; }
           .fg-danger { color: var(--danger); }
@@ -104,10 +106,11 @@ module Citri
             84% { opacity: 0.8; }
             100% { opacity: 0; transform: scale(1.5); }
           }
-          @media (prefers-reduced-motion: reduce) {
-            .lemon .wv1, .lemon .wv2, .lemon .drop, .lemon .rip { animation: none; }
-            .lemon .level { transition: none; }
-          }
+            @media (prefers-reduced-motion: reduce) {
+              .lemon .wv1, .lemon .wv2, .lemon .drop, .lemon .rip { animation: none; }
+              .lemon .level { transition: none; }
+              .phase-fade { transition: none; }
+            }
           .logs h2 { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
           .logs select, .logs input { font: inherit; font-size: 12px; background: var(--bg);
                   color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; }
@@ -195,12 +198,12 @@ module Citri
                     <span aria-live="polite"><span class="badge success" id="badge">idle</span></span>
                   </div>
                   <div class="wip-row" id="row-prefill">
-                    <span class="num" id="prefill-tokens">0 / 0 tokens</span>
+                    <span class="num phase-fade" id="prefill-tokens">0 / 0 tokens</span>
                     <span class="muted" id="prefill-pct">0%</span>
                     <span class="fg-info">prefill</span>
                   </div>
                   <div class="wip-row" id="row-decode">
-                    <span class="num" id="decode-tokens">0 / &mdash; tokens</span>
+                    <span class="num phase-fade" id="decode-tokens">0 / &mdash; tokens</span>
                     <span class="muted" id="decode-pct">0%</span>
                     <span class="fg-success">decode</span>
                   </div>
@@ -281,6 +284,31 @@ module Citri
 
         const fmt = (n, digits = 1) => (n === null || n === undefined || !isFinite(n))
           ? '\u2014' : Number(n).toFixed(digits);
+        // Token counters tween between polls (1600 ms = 80% of the 2 s poll,
+        // ease-out cubic); re-targeting mid-tween restarts from the displayed
+        // value. Snap instantly under prefers-reduced-motion.
+        const TWEEN_MS = 1600;
+        const rowTweens = {}; // 'prefill' | 'decode' -> { raf, shown }
+        let lastState = null;
+        const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+        const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+        // Tween the numerator from its displayed value to the target; the
+        // denominator and suffix stay static (denom 0 renders as em dash).
+        function tweenNum(key, el, numerator, denominator, suffix) {
+          const t = rowTweens[key] || (rowTweens[key] = { raf: 0, shown: numerator });
+          cancelAnimationFrame(t.raf);
+          const set = (n) => { el.textContent = n.toLocaleString() + ' / ' +
+            (denominator ? denominator.toLocaleString() : '\u2014') + suffix; };
+          if (reducedMotion() || t.shown === numerator) { t.shown = numerator; set(numerator); return; }
+          const from = t.shown, start = performance.now();
+          const step = (now) => {
+            const k = Math.min(1, (now - start) / TWEEN_MS);
+            t.shown = Math.round(from + (numerator - from) * easeOutCubic(k));
+            set(t.shown);
+            if (k < 1) t.raf = requestAnimationFrame(step);
+          };
+          t.raf = requestAnimationFrame(step);
+        }
         const fmtCount = (n) => {
           if (!isFinite(n)) return '\u2014';
           if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
@@ -358,11 +386,36 @@ module Citri
           svg.setAttribute('aria-label',
             (p.isReading ? 'prefill' : p.isGenerating ? 'decode' : 'idle') + ' ' + juicePct + '%, ' + fmt(live.tok_s, 1) + ' tok/s');
           $('live-tok').textContent = fmt(live.tok_s, 1);
-          $('prefill-tokens').textContent = (live.prompt_processed ?? 0).toLocaleString() + ' / ' +
-            (live.prompt_total ?? live.prompt_tokens ?? 0).toLocaleString() + ' tokens';
+          const prefillNum = live.prompt_processed ?? 0;
+          const prefillDenom = live.prompt_total ?? live.prompt_tokens ?? 0;
+          const decodeNum = live.generated ?? 0;
+          const decodeDenom = live.max_output_tokens || 0;
+          const phaseChanged = live.state !== lastState;
+          lastState = live.state;
+          if (phaseChanged) {
+            // Phase change: no backward count — crossfade the rows out (200 ms),
+            // then snap the new phase's values in without tweening.
+            const snap = (id, key, numerator, text) => {
+              const el = $(id);
+              const t = rowTweens[key] || (rowTweens[key] = { raf: 0, shown: 0 });
+              cancelAnimationFrame(t.raf);
+              el.classList.add('fading');
+              setTimeout(() => {
+                el.textContent = text;
+                rowTweens[key] = { raf: 0, shown: numerator };
+                el.classList.remove('fading');
+              }, 200);
+            };
+            snap('prefill-tokens', 'prefill', prefillNum, prefillNum.toLocaleString() + ' / ' +
+              prefillDenom.toLocaleString() + ' tokens');
+            snap('decode-tokens', 'decode', decodeNum, decodeNum.toLocaleString() + ' / ' +
+              (decodeDenom ? decodeDenom.toLocaleString() : '\u2014') + ' tokens');
+          } else {
+            // ponytail: a crossfade in flight can be preempted by the next poll; worst case one fade is cut short.
+            tweenNum('prefill', $('prefill-tokens'), prefillNum, prefillDenom, ' tokens');
+            tweenNum('decode', $('decode-tokens'), decodeNum, decodeDenom, ' tokens');
+          }
           $('prefill-pct').textContent = p.readPct + '%';
-          $('decode-tokens').textContent = (live.generated ?? 0).toLocaleString() + ' / ' +
-            (live.max_output_tokens ? live.max_output_tokens.toLocaleString() : '\u2014') + ' tokens';
           $('decode-pct').textContent = p.genPct + '%';
           $('context-tokens').textContent = (live.prompt_tokens ?? 0).toLocaleString() + ' / ' +
             ((data.engine && data.engine.max_context) || 0).toLocaleString() + ' context';
