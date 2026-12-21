@@ -196,6 +196,23 @@ class OpenAITest < Minitest::Test
     assert_includes html, 'var(--juice, #f5cf1e)'
     assert_includes html, 'var(--warning, #e6b800)'
     assert_includes html, 'var(--success, #5e9e3a)'
+    # PO card simplification: no status dots, no duplicate phase text.
+    refute_includes html, 'dot-read'
+    refute_includes html, 'dot-gen'
+    refute_includes html, 'id="phase"'
+    # tok/s moved to the first wip-row (where the dots were).
+    first_row = html.index('<div class="wip-row">')
+    tok_at = html.index('<div class="tok">')
+    second_row = html.index('<div class="wip-row">', first_row + 1)
+    assert tok_at && first_row && tok_at > first_row && (second_row.nil? || tok_at < second_row),
+           'live-tok row must be inside the first wip-row'
+    assert_includes html, 'id="live-tok"'
+    # Badge shows the current phase, not busy/idle.
+    assert_includes html, "badge($('badge'), live.busy ? 'warning' : 'success', live.phase ?? live.state);"
+    # Active-phase row highlight.
+    assert_includes html, '.wip-row.active'
+    assert_includes html, "classList.toggle('active', p.isReading)"
+    assert_includes html, "classList.toggle('active', p.isGenerating)"
   end
 
   def test_local_client_reads_streamed_and_buffered_replies

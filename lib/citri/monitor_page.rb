@@ -59,9 +59,7 @@ module Citri
                        gap: 8px; text-align: right; font-size: 13px; }
           .wip-row { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
           .wip-row.muted { color: var(--muted); }
-          .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--muted);
-                 transition: background 400ms; }
-          .phase { font-weight: 600; }
+          .wip-row.active { font-weight: 700; }
           .num { font-variant-numeric: tabular-nums; }
           .fg-info { color: var(--info); font-weight: 600; }
           .fg-success { color: var(--success); font-weight: 600; }
@@ -190,21 +188,18 @@ module Citri
                       <ellipse class="rip" cx="384" cy="370" rx="16" ry="3.5" style="animation-delay: 1.6s;" />
                     </g>
                   </svg>
-                  <div class="tok"><span id="live-tok">0.0</span> <small>tok/s</small></div>
                 </div>
                 <div class="wip-stats">
                   <div class="wip-row">
-                    <span class="dot" id="dot-read"></span>
-                    <span class="dot" id="dot-gen"></span>
+                    <div class="tok"><span id="live-tok">0.0</span> <small>tok/s</small></div>
                     <span aria-live="polite"><span class="badge success" id="badge">idle</span></span>
-                    <span class="phase" id="phase">idle</span>
                   </div>
-                  <div class="wip-row">
+                  <div class="wip-row" id="row-prefill">
                     <span class="num" id="prefill-tokens">0 / 0 tokens</span>
                     <span class="muted" id="prefill-pct">0%</span>
                     <span class="fg-info">prefill</span>
                   </div>
-                  <div class="wip-row">
+                  <div class="wip-row" id="row-decode">
                     <span class="num" id="decode-tokens">0 / &mdash; tokens</span>
                     <span class="muted" id="decode-pct">0%</span>
                     <span class="fg-success">decode</span>
@@ -357,10 +352,9 @@ module Citri
           const svg = $('citri-svg');
           svg.style.setProperty('--citron-juice', juiceColor(live.phase, !p.isReading && !p.isGenerating));
           svg.setAttribute('aria-valuenow', Math.round(juicePct));
-          $('dot-read').style.background = p.isReading ? 'var(--info)' : 'var(--muted)';
-          $('dot-gen').style.background = p.isGenerating ? 'var(--success)' : 'var(--muted)';
-          badge($('badge'), live.busy ? 'warning' : 'success', live.busy ? 'busy' : 'idle');
-          $('phase').textContent = live.phase ?? live.state;
+          $('row-prefill').classList.toggle('active', p.isReading);
+          $('row-decode').classList.toggle('active', p.isGenerating);
+          badge($('badge'), live.busy ? 'warning' : 'success', live.phase ?? live.state);
           svg.setAttribute('aria-label',
             (p.isReading ? 'prefill' : p.isGenerating ? 'decode' : 'idle') + ' ' + juicePct + '%, ' + fmt(live.tok_s, 1) + ' tok/s');
           $('live-tok').textContent = fmt(live.tok_s, 1);
