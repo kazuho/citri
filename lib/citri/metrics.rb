@@ -73,7 +73,7 @@ module Citri
 
     def record(id:, time:, duration_s:, finish:, prompt_tokens:, cached_tokens:,
                output_tokens:, prompt_ms:, decode_ms:, decode_tok_s:,
-               cache_key: nil, conversation_id: nil,
+               cache_key: nil, conversation_id: nil, cache_session: nil,
                drafts_offered: 0, drafts_accepted: 0, error_message: nil)
       prefill_tok_s = if prompt_ms.to_f.positive?
                         ((prompt_tokens - cached_tokens) / (prompt_ms / 1000.0)).round(2)
@@ -94,6 +94,7 @@ module Citri
                      output_tokens: output_tokens, prompt_ms: prompt_ms, decode_ms: decode_ms,
                      decode_tok_s: decode_tok_s, prefill_tok_s: prefill_tok_s,
                      cache_key: cache_key, conversation_id: conversation_id,
+                     cache_session: cache_session,
                      drafts_offered: drafts_offered,
                      drafts_accepted: drafts_accepted, error_message: error_message}
         @history.shift while @history.size > HISTORY_LIMIT

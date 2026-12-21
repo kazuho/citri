@@ -260,12 +260,13 @@ module Citri
 
         // requests are newest-first; idx is the position in that list.
         // Keyless clients (no prompt_cache_key, no conversation id) reuse the live session via
-        // pure prefix matching, so compare against the time-previous request (idx+1).
+        // pure prefix matching, so compare against the time-previous request that used the
+        // same cache session (cache_session is the PromptCache slot id).
         // A cached=0 with a warm predecessor means the prompt prefix diverged; otherwise cold start.
         function coldCause(r, requests, idx) {
           if (r.cached_tokens > 0) return '';
           if (r.cache_key === null) {
-            const prev = requests[idx + 1];
+            const prev = requests.slice(idx + 1).find((p) => p.cache_session === r.cache_session);
             return (prev && prev.cached_tokens > 0) ? 'prefix diverged' : 'cold start';
           }
           const prev = requests.find((p) => p.id !== r.id && p.cache_key === r.cache_key);
@@ -401,8 +402,9 @@ module Citri
             conv.textContent = trunc(r.conversation_id);
             cells[1].append(conv);
             const key = document.createElement('code');
-            key.title = r.cache_key || '';
-            key.textContent = trunc(r.cache_key);
+            key.title = r.cache_key || (r.cache_session != null ? 'slot #' + r.cache_session : '');
+            key.textContent = r.cache_key === null && r.cache_session != null
+              ? 'slot #' + r.cache_session : trunc(r.cache_key);
             cells[2].append(key);
             cells[3].textContent = timeLabel(r.time);
             badge(cells[4], finishVariant(r.finish), r.finish);

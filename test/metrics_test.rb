@@ -19,9 +19,17 @@ class MetricsTest < Minitest::Test
                  snapshot[:totals])
     assert_equal 1, snapshot[:requests_kept]
     expected_keys = %i[id time duration_s finish prompt_tokens cached_tokens output_tokens
-                       prompt_ms decode_ms decode_tok_s prefill_tok_s cache_key conversation_id drafts_offered drafts_accepted error_message].sort
+                       prompt_ms decode_ms decode_tok_s prefill_tok_s cache_key conversation_id cache_session drafts_offered drafts_accepted error_message].sort
     assert_equal expected_keys, snapshot[:requests].first.keys.sort
     assert_equal 'stop', snapshot[:requests].first[:finish]
+  end
+
+  def test_record_carries_cache_session_when_given
+    m = Citri::Metrics.new
+    record(m, cache_session: 3)
+    assert_equal 3, m.snapshot[:requests].first[:cache_session]
+    record(m)
+    assert_nil m.snapshot[:requests].first[:cache_session]
   end
 
   def test_record_carries_error_message
