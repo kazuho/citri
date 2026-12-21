@@ -20,6 +20,8 @@ module Citri
   #                            generate, yielding :content, :reasoning_content
   #                            or :tool_calls; returns [finish_reason, cached_tokens]
   #   close
+  #   memory_cache               the prompt cache for the memory guard, or nil;
+  #                            the guard checks resident_bytes and may drop_all
   #
   # complete runs with the slot held, one request at a time, and reports the
   # prompt and each token through timings. Output buffers text for it.
@@ -28,6 +30,7 @@ module Citri
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     ROUTES = %w[/v1 /props /slots /health /tools /metrics /monitor].freeze
     SLOT = Mutex.new
+    DEFAULT_MEMORY_FLOOR_MIB = 2048
 
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols.
@@ -176,6 +179,30 @@ module Citri
       openai_error(500, 'Inference failed')
     end
 
+    # Engine hook: the object the memory guard inspects before each completion
+    # (resident_bytes) and frees when it refuses (drop_all). nil: no cache.
+    def memory_cache = nil
+
+    # CITRI_MEMORY_FLOOR_MIB in MiB; 0 disables the guard. Missing, empty,
+    # non-integer or negative falls back to the default.
+    def self.memory_floor_mib
+      raw = ENV['CITRI_MEMORY_FLOOR_MIB']
+      floor = begin
+                Integer(raw, 10)
+              rescue ArgumentError, TypeError
+                DEFAULT_MEMORY_FLOOR_MIB
+              end
+      floor.negative? ? DEFAULT_MEMORY_FLOOR_MIB : floor
+    end
+
+    # MemAvailable from /proc/meminfo in bytes; nil when unreadable or absent.
+    def self.available_memory_bytes
+      line = File.read('/proc/meminfo')[/MemAvailable:\s+(\d+)\s+kB/, 1]
+      line && line.to_i * 1024
+    rescue Errno::ENOENT, Errno::EACCES
+      nil
+    end
+
     private
 
     def openai_error(status, message, code = nil)
@@ -216,6 +243,14 @@ module Citri
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, cache_key: cache_key, reuse: reuse)
+
+      if (reason = memory_guard_reason)
+        @metrics.record(id: "rejected-#{SecureRandom.hex(12)}", time: Time.now.to_f, duration_s: 0.0,
+                        finish: 'rejected', prompt_tokens: 0, cached_tokens: 0, output_tokens: 0,
+                        prompt_ms: 0.0, decode_ms: 0.0, decode_tok_s: 0.0,
+                        cache_key: cache_key, conversation_id: conversation_id, error_message: reason)
+        return openai_error(503, "Server memory too low (#{reason})", 'memory_guard')
+      end
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
@@ -370,6 +405,28 @@ module Citri
       choice = chat ? {message: message} : {text: message[:content]}
       [200, {'content-type' => 'application/json'},
        [JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))]]
+    end
+
+    # nil when the request may run or the guard is disabled; a reason string
+    # when it must be refused, after freeing the cache under the slot lock.
+    def memory_guard_reason
+      floor = Citri::OpenAI.memory_floor_mib
+      return nil unless floor.positive?
+      available = Citri::OpenAI.available_memory_bytes
+      return nil unless available
+      cache = memory_cache
+      resident = cache.respond_to?(:resident_bytes) ? cache.resident_bytes : 0
+      floor_bytes = floor * 1024**2
+      if available < floor_bytes
+        reason = "#{available / 1024**2} MiB available < #{floor} MiB floor"
+      elsif resident > available - floor_bytes
+        reason = "cache #{resident / 1024**2} MiB exceeds headroom #{(available - floor_bytes) / 1024**2} MiB"
+      else
+        return nil
+      end
+      warn "citri: memory guard: #{reason}; dropping cache"
+      SLOT.synchronize { cache.drop_all } if cache.respond_to?(:drop_all)
+      reason
     end
   end
 end

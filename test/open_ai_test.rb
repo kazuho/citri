@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'stringio'
 require 'tmpdir'
 require 'rack/mock_request'
@@ -12,18 +13,20 @@ class OpenAITest < Minitest::Test
   class Engine
     include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
-    attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
-    attr_accessor :pieces, :failure, :failure_after, :drafts
+    attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests, :prepares
+    attr_accessor :pieces, :failure, :failure_after, :drafts, :memory_cache
 
     def initialize(pieces: [], seed: nil, max_output_tokens: nil, drafts: nil)
       @model_id, @context_size, @pieces, @default_seed, @max_output_tokens = 'fake', 16, pieces, seed, max_output_tokens
       @drafts = drafts
       @requests = []
+      @prepares = 0
     end
 
     def properties = {modalities: {vision: false}}
 
     def prepare(request)
+      @prepares += 1
       text = request.chat ? request.data.fetch('messages').map { |m| m.fetch('content') }.join : request.data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       Prepared.new(text.size, request)
@@ -50,6 +53,50 @@ class OpenAITest < Minitest::Test
     end
 
     def close; end
+  end
+
+  # Stand-in for the engine's prompt cache for the memory guard: how much RAM
+  # it holds resident and how many times drop_all was called.
+  class FakeCache
+    attr_reader :resident_bytes, :drops
+    def initialize(resident_bytes, drops = 0)
+      @resident_bytes, @drops = resident_bytes, drops
+    end
+    def drop_all
+      @drops += 1
+    end
+  end
+
+  MIB = 1024 * 1024
+
+  # Replaces a Citri::OpenAI class method until teardown restores the original.
+  def stub_class_method(name, value)
+    singleton = Citri::OpenAI.singleton_class
+    original = singleton.instance_method(name)
+    singleton.define_method(name) { value }
+    (@stub_cleanup ||= []) << -> { singleton.define_method(name, original) }
+  end
+
+  def stub_memory_floor(mib) = stub_class_method(:memory_floor_mib, mib)
+  def stub_available_memory(bytes) = stub_class_method(:available_memory_bytes, bytes)
+
+  def teardown
+    @stub_cleanup&.each(&:call)
+    @stub_cleanup = nil
+  end
+
+  # Sets CITRI_MEMORY_FLOOR_MIB for the block, restoring the previous value.
+  def with_memory_floor_env(value)
+    saved = ENV['CITRI_MEMORY_FLOOR_MIB']
+    if value.nil?
+      ENV.delete('CITRI_MEMORY_FLOOR_MIB')
+    else
+      ENV['CITRI_MEMORY_FLOOR_MIB'] = value
+    end
+    yield
+  ensure
+    ENV.delete('CITRI_MEMORY_FLOOR_MIB')
+    ENV['CITRI_MEMORY_FLOOR_MIB'] = saved unless saved.nil?
   end
 
   def post(app, path, data)
@@ -411,5 +458,95 @@ class OpenAITest < Minitest::Test
     assert_raises(ArgumentError) { Citri::Launcher.parse(%w[stray]) }
     assert_raises(ArgumentError) { Citri::Launcher.load_engine('qwen4/mac') }
     assert_raises(ArgumentError) { Citri::Launcher.load_engine('Qwen4/../Mac') }
+  end
+
+  def test_memory_guard_refuses_when_available_below_floor
+    engine = Engine.new(pieces: %w[a])
+    engine.memory_cache = FakeCache.new(0)
+    stub_memory_floor 2048
+    stub_available_memory 1024 * MIB
+    out, log = quiet { @r = post(engine, '/v1/chat/completions', messages: [{role: 'user', content: 'Hi'}]) }
+    status, headers, body = @r
+    assert_equal 503, status
+    assert_equal 'application/json', headers['content-type']
+    error = JSON.parse(body).fetch('error')
+    assert_equal 'memory_guard', error['code']
+    assert_match(/memory too low/i, error['message'])
+    assert_equal 1, engine.memory_cache.drops
+    assert_equal 0, engine.prepares
+    assert engine.requests.empty?
+    snapshot = JSON.parse(get(engine, '/metrics')[2].join)
+    assert_equal 'rejected', snapshot['requests'].first['finish']
+    assert_equal 1, snapshot['totals']['requests_rejected']
+    assert_equal 1, snapshot['finish_counts']['rejected']
+    assert_equal 0, snapshot['requests'].first['prompt_tokens']
+    assert_includes get(engine, '/metrics/prometheus')[2].join, 'citri:requests_rejected_total 1'
+  end
+
+  def test_memory_guard_refuses_when_cache_exceeds_headroom
+    engine = Engine.new(pieces: %w[a])
+    engine.memory_cache = FakeCache.new(3000 * MIB)
+    stub_memory_floor 2048
+    stub_available_memory 4096 * MIB
+    status, _, body = quiet { post(engine, '/v1/completions', prompt: 'x') }
+    assert_equal 503, status
+    error = JSON.parse(body).fetch('error')
+    assert_equal 'memory_guard', error['code']
+    assert_match(/headroom/i, error['message'])
+    assert_equal 1, engine.memory_cache.drops
+  end
+
+  def test_memory_guard_allows_when_enough_memory
+    engine = Engine.new(pieces: %w[he llo])
+    engine.memory_cache = FakeCache.new(100 * MIB)
+    stub_memory_floor 2048
+    stub_available_memory 8192 * MIB
+    status, _, body = quiet { post(engine, '/v1/completions', prompt: 'hi') }
+    assert_equal 200, status
+    assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'text')
+    assert_equal 0, engine.memory_cache.drops
+    assert_equal 1, engine.prepares
+  end
+
+  def test_memory_guard_disabled_when_floor_zero
+    engine = Engine.new(pieces: %w[a])
+    engine.memory_cache = FakeCache.new(1 << 30)
+    stub_memory_floor 0
+    stub_available_memory 1 * MIB
+    status, _, _ = quiet { post(engine, '/v1/completions', prompt: 'x') }
+    assert_equal 200, status
+    assert_equal 0, engine.memory_cache.drops
+  end
+
+  def test_memory_guard_stream_request_returns_json_503_without_sse
+    engine = Engine.new(pieces: %w[a])
+    engine.memory_cache = FakeCache.new(0)
+    stub_memory_floor 2048
+    stub_available_memory 1024 * MIB
+    status, headers, body = quiet { post(engine, '/v1/completions', prompt: 'x', stream: true) }
+    assert_equal 503, status
+    assert_equal 'application/json', headers['content-type']
+    assert_equal 'memory_guard', JSON.parse(body).dig('error', 'code')
+    refute_includes body, 'data:'
+    refute_includes headers['content-type'], 'text/event-stream'
+  end
+
+  def test_memory_guard_is_permissive_without_proc_meminfo
+    engine = Engine.new(pieces: %w[a])
+    engine.memory_cache = FakeCache.new(1 << 30)
+    stub_memory_floor 2048
+    stub_available_memory nil
+    status, _, _ = quiet { post(engine, '/v1/completions', prompt: 'x') }
+    assert_equal 200, status
+    assert_equal 0, engine.memory_cache.drops
+  end
+
+  def test_memory_floor_env_parsing
+    with_memory_floor_env(nil) { assert_equal 2048, Citri::OpenAI.memory_floor_mib }
+    with_memory_floor_env('0') { assert_equal 0, Citri::OpenAI.memory_floor_mib }
+    with_memory_floor_env('512') { assert_equal 512, Citri::OpenAI.memory_floor_mib }
+    with_memory_floor_env('abc') { assert_equal 2048, Citri::OpenAI.memory_floor_mib }
+    with_memory_floor_env('') { assert_equal 2048, Citri::OpenAI.memory_floor_mib }
+    with_memory_floor_env('-5') { assert_equal 2048, Citri::OpenAI.memory_floor_mib }
   end
 end
