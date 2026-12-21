@@ -214,7 +214,7 @@ module Citri
         <script>
         const $ = (id) => document.getElementById(id);
         const NOTEWORTHY = ['error', 'disconnect', 'rejected'];
-        const DROPS_KEY = 'LlamaUi.monitor.drops.enabled';
+        const DROPS_KEY = 'citri-monitor.drops.enabled';
         let lastData = null;
         let lastUpdated = '';
         let dropDur = 1.5;
