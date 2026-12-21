@@ -284,9 +284,9 @@ module Citri
                             prompt_ms: stats ? stats[:prompt_ms] : 0.0,
                             decode_ms: stats ? stats[:predicted_ms] : 0.0,
                             decode_tok_s: stats ? stats[:predicted_per_second].round(1) : 0.0,
-                             cache_key: request.cache_key, conversation_id: conversation_id,
-                             cache_session: timings.cache_session,
-                             drafts_offered: stats&.fetch(:drafts_offered, 0) || 0,
+                            cache_key: request.cache_key, conversation_id: conversation_id,
+                            cache_session: timings.cache_session,
+                            drafts_offered: stats&.fetch(:drafts_offered, 0) || 0,
                             drafts_accepted: stats&.fetch(:drafts_accepted, 0) || 0,
                             error_message: disconnect_flag[:disconnected] ? nil : error_message)
           end
