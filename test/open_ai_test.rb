@@ -13,7 +13,7 @@ class OpenAITest < Minitest::Test
     include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
     attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
-    attr_accessor :pieces, :failure
+    attr_accessor :pieces, :failure, :failure_after
 
     def initialize(pieces: [], seed: nil, max_output_tokens: nil)
       @model_id, @context_size, @pieces, @default_seed, @max_output_tokens = 'fake', 16, pieces, seed, max_output_tokens
@@ -32,11 +32,12 @@ class OpenAITest < Minitest::Test
       @requests << [request, limit]
       timings.start_prompt(prepared.prompt_tokens, 0)
       timings.advance_prompt(prepared.prompt_tokens)
-      raise failure if failure
+      raise failure if failure && failure_after.nil?
       timings.finish_prompt
       output = Output.new(request.stops) { |s| yield :content, s }
       reason = catch(:stop) do
-        @pieces.first(limit).each do |piece|
+        @pieces.first(limit).each_with_index do |piece, i|
+          raise failure if failure && !failure_after.nil? && i == failure_after
           timings.record_token
           throw :stop, 'stop' unless output.write(piece)
         end
@@ -188,6 +189,112 @@ class OpenAITest < Minitest::Test
     parser = Citri::LocalClient::EventParser.new { |data| events << data }
     "data: {\"a\":1}\n\ndata: [DONE]\n\n".each_char { |c| parser.write(c) }
     assert_equal ['{"a":1}', '[DONE]'], events
+  end
+
+  def test_metrics_json_prometheus_and_monitor
+    engine = Engine.new(pieces: %w[a])
+    quiet { post(engine, '/v1/completions', prompt: 'x') }
+    status, headers, body = get(engine, '/metrics')
+    assert_equal [200, 'application/json'], [status, headers['content-type']]
+    snapshot = JSON.parse(body.join)
+    assert_equal %w[live requests requests_kept totals stats finish_counts].sort, snapshot.keys.sort
+    assert_equal 1, snapshot['totals']['requests']
+
+    status, headers, body = get(engine, '/metrics/prometheus')
+    assert_equal [200, 'text/plain; version=0.0.4'], [status, headers['content-type']]
+    assert_includes body.join, '# HELP llamacpp:prompt_tokens_total'
+    assert_includes body.join, '# HELP citri:requests_total'
+
+    status, headers, body = get(engine, '/metrics?format=prometheus')
+    assert_equal 'text/plain; version=0.0.4', headers['content-type']
+    env = Rack::MockRequest.env_for('/metrics', 'HTTP_ACCEPT' => 'text/plain')
+    assert_equal 'text/plain; version=0.0.4', engine.call(env)[1]['content-type']
+
+    env = Rack::MockRequest.env_for('/metrics', method: 'POST')
+    assert_equal 405, engine.call(env)[0]
+    env = Rack::MockRequest.env_for('/monitor', method: 'POST')
+    assert_equal 405, engine.call(env)[0]
+
+    status, headers, body = get(engine, '/monitor')
+    assert_equal [200, 'text/html'], [status, headers['content-type']]
+    assert_includes body.join, 'metrics?all_requests=true'
+  end
+
+  def test_metrics_records_successful_completion
+    engine = Engine.new(pieces: %w[he llo])
+    quiet { post(engine, '/v1/chat/completions', messages: [{role: 'user', content: 'Hi'}]) }
+    snapshot = JSON.parse(get(engine, '/metrics')[2].join)
+    assert_equal 1, snapshot['requests'].size
+    assert_equal 1, snapshot['requests_kept']
+    assert_equal 1, snapshot['totals']['requests']
+    entry = snapshot['requests'].first
+    assert_operator entry['prompt_tokens'], :>, 0
+    assert_operator entry['output_tokens'], :>, 0
+    assert_equal 'stop', entry['finish']
+    assert_equal 'idle', snapshot['live']['state']
+    assert_equal false, snapshot['live']['busy']
+  end
+
+  def test_metrics_records_engine_error_without_leaking_output
+    engine = Engine.new(pieces: %w[secretoutput secretoutput])
+    engine.failure = StandardError.new('boom secretoutput in generated text')
+    engine.failure_after = 1
+    quiet { post(engine, '/v1/completions', prompt: 'x') }
+    snapshot = JSON.parse(get(engine, '/metrics')[2].join)
+    assert_equal 1, snapshot['requests'].size
+    entry = snapshot['requests'].first
+    assert_equal 'error', entry['finish']
+    assert_operator entry['error_message'].length, :<=, 200
+    refute_includes entry['error_message'], 'secretoutput'
+  end
+
+  def test_metrics_limit_caps_requests_but_requests_kept_is_full
+    engine = Engine.new(pieces: %w[a])
+    quiet { 3.times { post(engine, '/v1/completions', prompt: 'x') } }
+    snapshot = JSON.parse(get(engine, '/metrics?limit=2')[2].join)
+    assert_equal 2, snapshot['requests'].size
+    assert_equal 3, snapshot['requests_kept']
+    snapshot = JSON.parse(get(engine, '/metrics?limit=bogus')[2].join)
+    assert_equal 3, snapshot['requests'].size
+    snapshot = JSON.parse(get(engine, '/metrics?limit=-1')[2].join)
+    assert_equal 3, snapshot['requests'].size
+  end
+
+  def test_metrics_records_streamed_completion
+    engine = Engine.new(pieces: %w[a b])
+    quiet { post(engine, '/v1/completions', prompt: 'x', stream: true) }
+    snapshot = JSON.parse(get(engine, '/metrics')[2].join)
+    assert_equal 1, snapshot['requests'].size
+    assert_equal 'stop', snapshot['requests'].first['finish']
+    assert_equal 2, snapshot['requests'].first['output_tokens']
+    assert_equal 'idle', snapshot['live']['state']
+  end
+
+  def test_timings_record_token_phase_and_on_token
+    timings = Citri::OpenAI::Timings.new
+    timings.start_prompt(2, 0)
+    seen = []
+    timings.on_token = ->(n, phase) { seen << [n, phase] }
+    timings.record_token('decode')
+    timings.record_token
+    assert_equal [[1, 'decode'], [2, nil]], seen
+    assert_equal 2, timings.predicted_n
+  end
+
+  def test_metrics_records_disconnect
+    engine = Engine.new(pieces: %w[a b c d])
+    env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
+                                    'CONTENT_TYPE' => 'application/json')
+    _, _, body = engine.call(env)
+    socket = Object.new
+    writes = 0
+    socket.define_singleton_method(:write) { |data| (writes += 1) == 2 ? raise(Errno::EPIPE) : data.bytesize }
+    socket.define_singleton_method(:close) { }
+    quiet { body.call(socket) }
+    snapshot = JSON.parse(get(engine, '/metrics')[2].join)
+    assert_equal 'disconnect', snapshot['requests'].first['finish']
+    assert_nil snapshot['requests'].first['error_message']
+    assert_equal 'idle', snapshot['live']['state']
   end
 
   def test_launcher_options

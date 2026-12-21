@@ -1,6 +1,9 @@
 require 'json'
 require 'securerandom'
+require 'uri'
 require_relative 'cancelled'
+require_relative 'metrics'
+require_relative 'monitor_page'
 
 module Citri
   # An OpenAI-compatible Rack application for engines that include it. This
@@ -23,7 +26,7 @@ module Citri
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
-    ROUTES = %w[/v1 /props /slots /health /tools].freeze
+    ROUTES = %w[/v1 /props /slots /health /tools /metrics /monitor].freeze
     SLOT = Mutex.new
 
     # A completion request after the checks common to every engine. sampling
@@ -34,6 +37,8 @@ module Citri
       attr_reader :predicted_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
+      # Called with the new predicted_n after each record_token.
+      attr_accessor :on_token
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
@@ -59,9 +64,10 @@ module Citri
                            time_ms: (clock - @start).round)
       end
 
-      def record_token
+      def record_token(phase = nil)
         @predicted_n += 1
         @last_token = clock
+        @on_token&.call(@predicted_n, phase)
       end
 
       def to_h
@@ -109,6 +115,7 @@ module Citri
     end
 
     def call(env)
+      @metrics ||= Metrics.new
       @openai_created ||= Time.now.to_i
       route = env['PATH_INFO'].to_s
       method = env['REQUEST_METHOD']
@@ -118,6 +125,21 @@ module Citri
                when '/props' then {role: 'model', model_alias: model_id, total_slots: 1}.merge(properties)
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: SLOT.locked?, n_ctx: context_size}]
+               when '/metrics', '/metrics/prometheus'
+                 return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
+                 params = URI.decode_www_form(env['QUERY_STRING'].to_s).to_h
+                 if route == '/metrics/prometheus' || params['format'] == 'prometheus' ||
+                    env['HTTP_ACCEPT'].to_s.downcase.include?('text/plain') ||
+                    env['HTTP_ACCEPT'].to_s.downcase.include?('openmetrics')
+                   return [200, {'content-type' => 'text/plain; version=0.0.4'}, [@metrics.prometheus]]
+                 end
+                 limit = Integer(params['limit'], exception: false)
+                 limit = nil if limit.nil? || limit <= 0
+                 return [200, {'content-type' => 'application/json'},
+                        [JSON.generate(@metrics.snapshot(all_requests: params['all_requests'] == 'true', limit: limit))]]
+               when '/monitor'
+                 return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
+                 return [200, {'content-type' => 'text/html'}, [MonitorPage.monitor_page]]
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{model_id}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -194,32 +216,81 @@ module Citri
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: model_id, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
       timings = Timings.new
+      # Shared with stream_response so a client disconnect is recorded distinctly
+      # from a server error.
+      disconnect_flag = {disconnected: false}
+      response_text = +''
       generate = proc do |&emit|
+        usage = stats = nil
+        finish = 'error'
+        error_message = nil
+        collect = ->(field, value) do
+          response_text << value.to_s if value.is_a?(String) && field != :tool_calls
+          emit.call(field, value)
+        end
         SLOT.synchronize do
-          reason, cached = complete(prepared, request, limit, timings, &emit)
-          stats = timings.to_h
-          warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                      base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                      stats[:predicted_n], stats[:predicted_per_second])
-          usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
-                   completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
-          [reason, usage, stats]
+          begin
+            started_at = Time.now.to_f
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            @metrics.begin_generation(prompt_tokens, limit)
+            timings.on_token = ->(n, phase) { @metrics.token(n, phase) }
+            previous_on_progress = timings.on_progress
+            timings.on_progress = ->(fields) do
+              previous_on_progress&.call(fields)
+              @metrics.progress(fields[:processed], fields[:total])
+            end
+            reason, cached = complete(prepared, request, limit, timings, &collect)
+            stats = timings.to_h
+            warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                        base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+                        stats[:predicted_n], stats[:predicted_per_second])
+            usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
+                     completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
+            finish = reason
+            [reason, usage, stats]
+          rescue Citri::Cancelled, Errno::EPIPE, Errno::ECONNRESET, IOError
+            # The client dropped the stream mid-generation.
+            disconnect_flag[:disconnected] = true
+            raise
+          rescue StandardError => e
+            sanitized = e.message.to_s.gsub(response_text, '') unless response_text.empty?
+            sanitized ||= e.message.to_s
+            error_message = "#{e.class}: #{sanitized}"[0, 200]
+            raise
+          ensure
+            # Covers a failure before start_prompt; never masks the original error.
+            stats ||= (timings.to_h rescue nil)
+            @metrics.end_generation
+            @metrics.record(id: base[:id], time: started_at,
+                            duration_s: (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(3),
+                            finish: disconnect_flag[:disconnected] ? 'disconnect' : finish,
+                            prompt_tokens: usage ? usage[:prompt_tokens] : prompt_tokens,
+                            cached_tokens: usage ? (usage.dig(:prompt_tokens_details, :cached_tokens) || 0) : (stats ? stats[:cache_n] : 0),
+                            output_tokens: stats ? stats[:predicted_n] : 0,
+                            prompt_ms: stats ? stats[:prompt_ms] : 0.0,
+                            decode_ms: stats ? stats[:predicted_ms] : 0.0,
+                            decode_tok_s: stats ? stats[:predicted_per_second].round(1) : 0.0,
+                            cache_key: request.cache_key, conversation_id: conversation_id,
+                            drafts_offered: 0, drafts_accepted: 0,
+                            error_message: disconnect_flag[:disconnected] ? nil : error_message)
+          end
         end
       end
       if stream
-        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, progress && timings)
+        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, progress && timings, disconnect_flag)
       else
         complete_response(base, chat, generate)
       end
     end
 
     # A callable body: the server passes it the connection once the headers are sent.
-    def stream_response(base, chat, include_usage, live_timings, generate, progress)
+    def stream_response(base, chat, include_usage, live_timings, generate, progress, disconnect_flag = nil)
       body = proc do |stream|
         lock = Mutex.new
         write = lambda do |data|
           lock.synchronize { stream.write(data) }
         rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+          disconnect_flag[:disconnected] = true if disconnect_flag
           raise Cancelled
         end
         # The chat UI abandons a stream that sends nothing for a few seconds, as
