@@ -17,53 +17,124 @@ module Citri
       raise
     end
 
-    def initialize(slot_bytes)
+    def initialize
       @io = self.class.open
-      @slot, @free, @refs = slot_bytes, [], []
+      @end, @free = 0, [] # the free extents [position, bytes], in order
     end
 
-    # Save each state range directly, without joining a whole checkpoint in RAM.
+    # Writes the strings one after another, without joining them in RAM, where
+    # they fit first. Returns the position.
     def store(parts)
-      raise ArgumentError, 'checkpoint larger than its slot' if parts.sum(&:bytesize) > @slot
-      index = @free.last || @refs.size
-      pos = index*@slot
+      bytes = parts.sum(&:bytesize)
+      index = @free.index { |_, free| free >= bytes }
+      at = pos = index ? @free[index].first : @end
       parts.each do |data|
         raise IOError, 'short checkpoint write' unless @io.pwrite(data,pos) == data.bytesize
         pos += data.bytesize
       end
-      @free.pop
-      @refs[index] = 1
-      index
+      if !index then @end = pos
+      elsif @free[index].last == bytes then @free.delete_at(index)
+      else @free[index] = [pos, @free[index].last-bytes]
+      end
+      at
     end
 
-    def load(index,sizes)
-      pos = index*@slot
+    def load(at,sizes)
       sizes.map do |bytes|
-        data = @io.pread(bytes,pos)
+        data = @io.pread(bytes,at)
         raise IOError, 'short checkpoint read' unless data.bytesize == bytes
-        pos += bytes
+        at += bytes
         data
       end
     end
 
-    # An unkeyed fork may still use a checkpoint held by the parked branch.
-    def retain(index) = @refs[index] += 1
-    def release(index)
-      @refs[index] -= 1
-      @free << index if @refs[index].zero?
+    def release(at,bytes)
+      return if bytes.zero?
+      index = @free.index { |pos,_| pos > at } || @free.size
+      @free.insert(index,[at,bytes])
+      [index,index-1].each do |i|
+        next if i.negative? || !(following = @free[i+1]) || @free[i].sum != following.first
+        @free[i] = [@free[i].first, @free[i].last+following.last]
+        @free.delete_at(i+1)
+      end
+      @end = @free.pop.first if @free.last.sum == @end
     end
     def close = @io.close
   end
 
-  # One resident sequence with checkpoints, and parked sessions in host memory
-  # or a spill file. The token history describes the KV actually written on
-  # device, including any accepted draft tokens. Checkpoints only belong to
-  # this history.
+  # What the cached sessions are made of: snapshots ([[parts, meta], ...]) in
+  # RAM or in a spill file. Sessions share them, and one is freed when the last
+  # reference to it is released. bytes counts each once.
+  class Blocks
+    Block = Struct.new(:bytes, :refs, :snapshots, :at) do
+      # A block equals only itself, whatever it holds.
+      def ==(other) = equal?(other)
+      def eql?(other) = equal?(other)
+      def hash = object_id.hash
+    end
+    attr_reader :bytes
+
+    def initialize(file_backed)
+      @file_backed, @bytes = file_backed, 0
+    end
+
+    # A block with one reference, the caller's. bytes: the size of the parts;
+    # snapshots may respond to value instead, which returns them (in RAM).
+    def add(bytes, snapshots)
+      at = nil
+      if @file_backed
+        parts = snapshots.flat_map(&:first)
+        at = (@spill ||= SpillFile.new).store(parts)
+        snapshots = snapshots.map { |list, meta| [list.map(&:bytesize), meta] }
+        bytes = parts.sum(&:bytesize)
+      end
+      @bytes += bytes
+      Block.new(bytes, 1, snapshots, at)
+    end
+
+    def read(block)
+      return block.snapshots.respond_to?(:value) ? block.snapshots.value : block.snapshots unless block.at
+      at = block.at
+      block.snapshots.map do |sizes, meta|
+        parts = @spill.load(at, sizes)
+        at += sizes.sum
+        [parts, meta]
+      end
+    end
+
+    def retain(block) = block.tap { block.refs += 1 }
+
+    def release(block)
+      block.refs -= 1
+      return unless block.refs.zero?
+      @bytes -= block.bytes
+      @spill.release(block.at, block.bytes) if block.at
+      block.snapshots = nil
+    end
+
+    def close = @spill&.close
+  end
+
+  # One conversation on the device, and the sessions that were there before it
+  # in host memory or a spill file. A session is a list of references: to its
+  # checkpoints (the state at a position) and to the pieces of its K/V, which
+  # is indexed by position, cut at its checkpoints at least. Conversations with the same
+  # beginning share both, whoever sent them.
+  #
+  # When the budget is used up, checkpoints go by a virtual clock, which ticks
+  # when another conversation than the last one is used. A conversation's end is
+  # worth the time it was last used, its second most important checkpoint one
+  # less, and so on; a shared checkpoint is worth the most that any
+  # conversation gives it. The one worth the least goes first, so that a
+  # conversation thins out as others are used, and goes with its end.
+  #
+  # The device's token history describes the K/V actually written there,
+  # including any accepted draft tokens.
   #
   # An engine subclasses it. bind(sampling, prompt_tokens) builds the graphs
   # for a request and sets @target, and @drafter if there is one; it can
-  # call park(@session_limit) and release_graph first. prefill_segment(ids,
-  # pos, stop, timings) prefills ids[pos...stop]; the prompt's last segment
+  # call park and release_graph first. prefill_segment(ids, pos, stop,
+  # timings) prefills ids[pos...stop]; the prompt's last segment
   # ends at ids.size-1, and an engine may leave a drafter's features out of
   # the others, since only that segment's drafter state has to be current
   # (a restored intermediate checkpoint then proposes less until the
@@ -76,8 +147,11 @@ module Citri
   # timings.excluded { ... } when timings is given.
   #
   # The target provides position, tokens, kv_bytes(n), transfer_kv(n, kv,
-  # stored_tokens = nil), state_bytes, snapshot and rewind(position, state);
-  # a drafter provides state_bytes, snapshot and rewind(state). A snapshot
+  # stored_tokens = nil, from: 0), state_bytes, snapshot and rewind(position,
+  # state). transfer_kv appends the K/V of positions from...n to the array kv
+  # as strings, or with stored_tokens (n) writes such an array back; kv may
+  # also be a file, with from 0 (for a saved session).
+  # A drafter provides state_bytes, snapshot and rewind(state). A snapshot
   # is [parts, meta]: byte strings the cache may store in a file, and
   # whatever the engine needs to restore them. A nil state resets.
   #
@@ -91,16 +165,21 @@ module Citri
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = 8192
-    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes)
+    # checkpoints: blocks by position, the last one at the end of tokens.
+    # pieces: [from, to, block], from 0 to the end of tokens.
+    # used: when the virtual clock says it was used.
+    Session = Struct.new(:tokens, :checkpoints, :pieces, :used)
     attr_reader :cached_tokens
 
-    def initialize(capacity, sessions: 4, ram_mib: 1024, storage: :ram)
-      raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
+    def initialize(capacity, ram_mib: 1024, storage: :ram)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
-      @session_limit, @budget = sessions, ram_mib*1024**2
-      @parked = []
-      @checkpoints = {}
+      @budget = ram_mib*1024**2
+      @blocks = Blocks.new(@file_backed)
+      @sessions = []
+      @clock = @used = 0 # now, and when the live conversation came
+      @checkpoints, @pieces = {}, []
+      @prompt_end = 0
       @capacity = capacity
     end
 
@@ -115,8 +194,8 @@ module Citri
       tokens = @target&.tokens
       raise ArgumentError, 'there is no session to save' if tokens.nil? || tokens.empty?
       live = states.map(&:snapshot)
-      points = @checkpoints.sort.map { |position, entry| [position, saved_state(entry)] }
-      bytes = SessionFile.write(path, fingerprint: fingerprint, key: @key, tokens: tokens, live: live, checkpoints: points,
+      points = @checkpoints.sort.map { |position, block| [position, @blocks.read(block)] }
+      bytes = SessionFile.write(path, fingerprint: fingerprint, tokens: tokens, live: live, checkpoints: points,
                                 kv: ->(io) { @target.transfer_kv(tokens.size, io) })
       [tokens.size, bytes]
     end
@@ -136,39 +215,42 @@ module Citri
         raise ArgumentError, 'the session K/V does not match this model' unless saved['kv_bytes'] == @target.kv_bytes(tokens.size)
         park
         self.checkpoints = {}
+        trim_pieces(0)
+        @used = @clock += 1
         @target.transfer_kv(tokens.size, io, tokens.size)
         @target.tokens.replace(tokens)
-        restore(tokens.size, [nil, saved['live']])
+        rewind(tokens.size, saved['live'])
         # The table as it was saved, which thinning already shaped; the oldest
         # go first if this cache's budget is smaller.
         points = saved['checkpoints']
         points.shift until points.empty? || points.size*state_bytes <= @budget
-        @checkpoints = points.to_h { |position, snapshots| [position, stored_checkpoint(snapshots)] }
-        @key = saved['key']
+        evict_for(points.size*state_bytes)
+        @checkpoints = points.to_h { |position, snapshots| [position, @blocks.add(state_bytes, snapshots)] }
+        @prompt_end = @checkpoints.keys.max || tokens.size
         [tokens.size, io.size]
       end
     end
 
     def close
-      trim_parked(0,0)
       release_graph
-      @spill&.close
+      discard(@sessions.last) until @sessions.empty?
+      @blocks.close
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, timings: nil, &emit)
       # Restoring, parking and resuming reuse the state staging that a
       # deferred snapshot may still be reading.
       join_pending_snapshot
       sampling = prepare_sampling(sampling, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
-      position = select_session(key,ids,boundary,reuse)
+      position = select_session(ids,boundary,reuse)
       unless position == @target.position
-        restore(position, @checkpoints[position])
+        restore(position)
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
-      trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
-      @key = key
+      trim_pieces(position)
+      @prompt_end = boundary
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
@@ -219,6 +301,7 @@ module Citri
       release_device
       @configuration = @target = @drafter = nil
       self.checkpoints = {}
+      trim_pieces(0)
     end
 
     # A checkpoint snapshot whose host copy is still running on a thread.
@@ -232,23 +315,26 @@ module Citri
       @pending_snapshot = nil
     end
 
-    # Replacing the table returns slots that no checkpoint uses any more.
+    # Replacing the table releases the checkpoints that leave it.
     def checkpoints=(table)
-      if @spill
-        live = table.values.map { |slot,_| slot.first }
-        @checkpoints.each_value { |slot,_| @spill.release(slot.first) unless live.include?(slot.first) }
-      end
+      @checkpoints.each { |position,block| @blocks.release(block) unless table[position].equal?(block) }
       @checkpoints = table
     end
 
+    # The live conversation's saved K/V holds only up to position.
+    def trim_pieces(position)
+      @blocks.release(@pieces.pop.last) while !@pieces.empty? && @pieces.last[1] > position
+    end
+
+    # The position up to which the live conversation's K/V is saved.
+    def saved_kv = @pieces.empty? ? 0 : @pieces.last[1]
+
     def states = [@target, @drafter].compact
 
-    # The snapshots of the target and the drafter. In a file they share one
-    # slot; the metadata and the range lengths stay in memory. With defer:,
-    # RAM storage and begin_snapshot on both, the copies to staging run now
-    # and a thread builds the snapshots while the GPU continues (see the
-    # class comment for when it is joined); saved_state resolves the
-    # deferred value on use.
+    # A block of the target's and the drafter's snapshots. With defer:, RAM
+    # storage and begin_snapshot on both, the copies to staging run now and a
+    # thread builds the snapshots while the GPU continues (see the class
+    # comment for when it is joined); reading the block waits for it.
     def snapshot(defer: false)
       join_pending_snapshot
       if defer && !@file_backed &&
@@ -257,36 +343,19 @@ module Citri
         thread = Thread.new { finishers.map(&:call) }
         thread.report_on_exception = false
         @pending_snapshot = thread
-        return [nil, DeferredSnapshot.new(thread)]
+        return @blocks.add(state_bytes, DeferredSnapshot.new(thread))
       end
-      snapshots = states.map(&:snapshot)
-      return [nil, snapshots] unless @file_backed
-      parts = snapshots.flat_map(&:first)
-      @spill ||= SpillFile.new(state_bytes)
-      [[@spill.store(parts), parts.map(&:bytesize)], snapshots.map { |part, meta| [part.size, meta] }]
-    end
-
-    # A checkpoint table entry for snapshots ([parts, meta] each), in RAM or
-    # in the spill file, as snapshot stores them.
-    def stored_checkpoint(snapshots)
-      return [nil, snapshots] unless @file_backed
-      parts = snapshots.flat_map(&:first)
-      @spill ||= SpillFile.new(state_bytes)
-      [[@spill.store(parts), parts.map(&:bytesize)], snapshots.map { |part, meta| [part.size, meta] }]
+      @blocks.add(state_bytes, states.map(&:snapshot))
     end
 
     # Position 0 has no checkpoint: nil states reset the target and drafter.
-    def saved_state(entry)
-      return [] unless entry
-      slot, snapshots = entry
-      snapshots = snapshots.value if snapshots.is_a?(DeferredSnapshot)
-      return snapshots unless slot
-      parts = @spill.load(*slot)
-      snapshots.map { |count, meta| [parts.shift(count), meta] }
+    def restore(position)
+      block = @checkpoints[position]
+      rewind(position, block ? @blocks.read(block) : [])
     end
 
-    def restore(position, entry)
-      target, draft = saved_state(entry)
+    def rewind(position, snapshots)
+      target, draft = snapshots
       @target.rewind(position,target)
       @drafter&.rewind(draft)
     end
@@ -299,101 +368,141 @@ module Citri
       checkpoints.keys.select { |pos| pos <= n }.max || 0
     end
 
-    def select_session(key, ids, boundary, reuse)
+    # Puts the conversation that shares the most with ids on the device, and
+    # returns the position to continue from.
+    def select_session(ids, boundary, reuse)
       live = @target.tokens
-      active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
       best = nil
-      position = active
+      position = reuse ? reusable(live,@checkpoints,ids,boundary) : 0
       if reuse
-        @parked.each do |entry|
-          next unless entry.key == key
-          n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
-          next if key.nil? && n*4 < entry.tokens.size
-          best, position = entry, n if n > position
+        @sessions.each do |session|
+          n = reusable(session.tokens,session.checkpoints,ids,boundary)
+          best, position = session, n if n > position
         end
       end
+      # From the last prompt's end on, the same conversation goes on, with
+      # another reply or without the reasoning of the last one. Otherwise its
+      # continuation is still to be expected.
+      return position unless best || (position < live.size && position < @prompt_end)
+      @clock += 1
+      needed = [(best ? best.checkpoints : @checkpoints)[position]]
+      moving = 0
       if best
-        @parked.delete_if { |entry| entry.equal?(best) }
-        resume(best,position)
-      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
-        park
+        needed << best.checkpoints[best.tokens.size]
+        if position == best.tokens.size
+          best.used = @clock
+          # It moves to the device: its K/V in host memory may go as soon as it
+          # is there.
+          moving = best.pieces.map(&:last).select { |block| block.refs == 1 }.sum(&:bytes)
+        end
       end
-      if !best && key != @key
-        # Different explicit identities have independent rollback histories.
-        self.checkpoints = {}
-      end
+      park(moving, needed)
+      resume(best,position) if best
+      @used = @clock
+      evict_for(0, needed: [@checkpoints[position]])
       position
     end
 
-    def resume(entry,position)
-      # A partial resume (a shorter or divergent branch sharing a prefix)
-      # must not destroy the parked tail: keep the original entry parked so
-      # returning to the full history still hits the cache instead of
-      # re-prefilling tens of thousands of tokens.
-      fork = position < entry.tokens.size
-      park unless entry.key && entry.key == @key
-      @target.transfer_kv(position,entry.kv,entry.tokens.size)
-      @target.tokens.replace(entry.tokens.first(position))
-      restore(position, position == entry.tokens.size ? entry.state : entry.checkpoints.fetch(position))
+    def resume(session,position)
+      pieces = session.pieces.select { |_,to,_| to <= position }
+      raise 'the session K/V has no cut here' unless pieces.last[1] == position
+      # What both conversations share is on the device already.
+      same = pieces.zip(@pieces).take_while { |a,b| b && a.last.equal?(b.last) }.size
+      @target.tokens.replace(session.tokens.first(position))
+      pieces.drop(same).each do |from,to,block|
+        @target.transfer_kv(to, @blocks.read(block).first.first, to, from: from)
+      end
+      checkpoints = session.checkpoints.select { |n,_| n <= position }
+      (pieces.map(&:last)+checkpoints.values).each { |block| @blocks.retain(block) }
       self.checkpoints = {}
-      @checkpoints = entry.checkpoints.select { |n,_| n <= position }
-      @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
-      @parked << entry if fork
-      fork_kept = fork
+      trim_pieces(0)
+      @checkpoints, @pieces = checkpoints, pieces
+      restore(position)
     ensure
-      discard(entry) unless fork_kept
+      # A session that ids leave before its end stays.
+      discard(session) if position == session.tokens.size
     end
 
     def state_bytes = states.sum(&:state_bytes)
-    def parked_bytes = @parked.sum(&:bytes)
 
-    def discard(entry)
-      return unless @file_backed
-      entry.kv.close
-      @spill.release(entry.state.first.first)
-      entry.checkpoints.each_value { |slot,_| @spill.release(slot.first) }
+    def discard(session)
+      @sessions.delete_if { |other| other.equal?(session) }
+      (session.pieces.map(&:last)+session.checkpoints.values).each { |block| @blocks.release(block) }
     end
 
-    def trim_parked(count, reserved_bytes)
-      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+    # Makes bytes more fit, if possible. The live conversation's own saved K/V
+    # goes first, since the device has it too, then the checkpoints worth the
+    # least. head: the position of the live conversation's end, which may have
+    # no checkpoint yet.
+    def evict_for(bytes, head: @checkpoints.keys.max, own: true, needed: [])
+      while @blocks.bytes+bytes > @budget
+        if own && @pieces.last&.last&.refs == 1
+          @blocks.release(@pieces.pop.last)
+        else
+          block = least_worth(head,needed)
+          return false unless block
+          drop(block)
+        end
+      end
+      true
     end
 
-    def park(max_entries = @session_limit-1)
+    # The checkpoint worth the least, except those needed.
+    def least_worth(head, needed)
+      worth = {}.compare_by_identity
+      count = lambda do |checkpoints, tail, used|
+        PromptCache.by_importance(checkpoints.keys | [tail]).each_with_index do |position,i|
+          next unless (block = checkpoints[position])
+          # Between equals, the one of the conversation used earlier goes.
+          worth[block] = [worth[block], [used-i,used]].compact.max
+        end
+      end
+      @sessions.each { |session| count.call(session.checkpoints, session.tokens.size, session.used) }
+      count.call(@checkpoints, head, @used) if head
+      worth.reject { |block,_| needed.include?(block) }.min_by(&:last)&.first
+    end
+
+    # Takes a checkpoint from every conversation. A session does not outlast its
+    # end: what is left of it then is what others share.
+    def drop(block)
+      @sessions.dup.each do |session|
+        position = session.checkpoints.key(block)
+        if position == session.tokens.size then discard(session)
+        elsif position then @blocks.release(session.checkpoints.delete(position))
+        end
+      end
+      self.checkpoints = @checkpoints.reject { |_,other| other.equal?(block) }
+    end
+
+    # Keeps the conversation on the device as a session, if the budget allows.
+    # It stays the live one, sharing the session's blocks. moving: bytes in
+    # use that are about to be freed. needed: checkpoints that must stay.
+    def park(moving = 0, needed = [])
       join_pending_snapshot
       tokens = @target.tokens
-      return if tokens.empty? || max_entries.zero?
-      bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
-      return if bytes > @budget
-      if @key && (old = @parked.find { |entry| entry.key == @key })
-        # Replace the parked entry only when the live sequence extends it.
-        # A shorter divergent branch keeps the longer parked fork alive.
-        if tokens.size >= old.tokens.size && tokens.first(old.tokens.size) == old.tokens
-          @parked.delete(old)
-          discard(old)
-        end
+      trim_pieces(tokens.size)
+      return if tokens.empty?
+      return if @target.kv_bytes(tokens.size)+state_bytes > @budget
+      bytes = @target.kv_bytes(tokens.size)-@target.kv_bytes(saved_kv)-moving
+      bytes += state_bytes unless @checkpoints[tokens.size]
+      return unless evict_for(bytes, head: tokens.size, own: false, needed: needed)
+      saved = saved_kv
+      # Also cut at multiples of SPACING, so that a piece on its way to a file
+      # takes little memory.
+      cuts = @checkpoints.keys + (saved/SPACING+1..tokens.size/SPACING).map { |i| i*SPACING } + [tokens.size]
+      cuts.select { |n| n > saved }.uniq.sort.each do |to|
+        kv = []
+        @target.transfer_kv(to, kv, from: saved)
+        @pieces << [saved, to, @blocks.add(kv.sum(&:bytesize), [[kv, nil]])]
+        saved = to
       end
-      points = @checkpoints.dup
-      # A prefill-only request already saved the live end of the sequence.
-      tip = points.delete(tokens.size)
-      points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
-      bytes += points.size*state_bytes
-      trim_parked(max_entries-1, bytes)
-      kv = @file_backed ? SpillFile.open : []
-      begin
-        @target.transfer_kv(tokens.size,kv)
-        if tip
-          state = tip
-          @spill&.retain(state.first.first)
-          points[tokens.size] = tip
-        else
-          state = snapshot
-        end
-        points.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
-      rescue StandardError
-        kv.close if @file_backed
-        raise
-      end
-      @parked << Parked.new(@key,tokens.dup,kv,state,points,bytes)
+      @checkpoints[tokens.size] ||= snapshot
+      # A session that this one continues has nothing more to offer.
+      @sessions.select { |old| old.tokens.size <= tokens.size && old.tokens == tokens.first(old.tokens.size) }
+               .each { |old| discard(old) unless needed.any? { |block| old.checkpoints.value?(block) } }
+      session = Session.new(tokens.dup, @checkpoints.dup, @pieces.dup, @used)
+      (session.pieces.map(&:last)+session.checkpoints.values).each { |block| @blocks.retain(block) }
+      @sessions << session
     end
 
     # The gap between neighboring checkpoints may grow with their distance from
@@ -409,6 +518,23 @@ module Citri
         kept << n if kept.last - (older[i+1] || 0) > [SPACING, GROWTH*(tail-kept.last)].max
       end
       kept.drop(1)
+    end
+
+    # The positions, the most important first: the end (the last), then in the
+    # reverse of the order in which they would go if the allowance above
+    # (GROWTH) shrank the table further.
+    def self.by_importance(positions)
+      left = positions.sort
+      tail = left.last
+      dropped = []
+      while left.size > 1
+        i = (0...left.size-1).min_by do |k|
+          newer = left[k+1]
+          newer == tail ? Float::INFINITY : (newer-(k.zero? ? 0 : left[k-1])).fdiv(tail-newer)
+        end
+        dropped << left.delete_at(i)
+      end
+      left + dropped.reverse
     end
 
     # Keep the planning pass and the actual prefill on the same schedule.
@@ -446,9 +572,8 @@ module Citri
         self.checkpoints = kept
         return
       end
-      kept.shift while !kept.empty? && (kept.size+1)*bytes + parked_bytes > @budget
       self.checkpoints = kept
-      trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
+      evict_for(bytes, head: position)
       @checkpoints[position] = snapshot(defer: true)
     end
   end

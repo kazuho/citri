@@ -43,12 +43,13 @@ class PromptCacheTest < Minitest::Test
       raise 'wrong checkpoint' unless n.zero? || saved == snapshot
     end
 
-    def transfer_kv(n,kv,stored_tokens=nil)
+    attr_reader :moved
+
+    def transfer_kv(n,kv,stored_tokens=nil,from:0)
+      @moved = @moved.to_i + n-from
       if kv.is_a?(Array)
-        stored_tokens ? @rows = kv.first(n) : kv.concat(@rows.first(n))
+        stored_tokens ? @rows[from,n-from] = kv.first.unpack('Q*') : kv << @rows[from...n].pack('Q*')
       elsif stored_tokens
-        raise 'unexpected named file' if File.exist?(kv.path)
-        raise 'wrong size' unless kv.size == kv_bytes(stored_tokens)
         @rows = kv.pread(kv_bytes(n),0).unpack('Q*')
       else
         kv.pwrite(@rows.first(n).pack('Q*'),0)
@@ -58,9 +59,27 @@ class PromptCacheTest < Minitest::Test
 
   def cache(target = Target.new, storage: :file, **options) = Cache.new(target, storage: storage, **options)
 
-  def warm(c,key,ids,reuse:true)
-    c.generate(ids,0,sampling:nil,seed:1,reuse:reuse,key:key)
+  def warm(c, ids,reuse:true)
+    c.generate(ids,0,sampling:nil,seed:1,reuse:reuse)
+    verify(c)
     c.cached_tokens
+  end
+
+  # Every block's references are those of the sessions and the live
+  # conversation, and the byte count is that of the blocks they refer to.
+  def verify(c)
+    get = ->(name) { c.instance_variable_get(name) }
+    held = get[:@checkpoints].values + get[:@pieces].map(&:last)
+    get[:@sessions].each { |s| held.concat(s.checkpoints.values, s.pieces.map(&:last)) }
+    counts = held.group_by(&:object_id).transform_values(&:size)
+    unique = held.uniq(&:object_id)
+    unique.each { |block| assert_equal counts[block.object_id], block.refs }
+    assert_equal unique.sum(&:bytes), get[:@blocks].bytes
+    get[:@sessions].each do |s|
+      assert_equal s.tokens.size, s.checkpoints.keys.max
+      assert_equal [0]+s.pieces.map { |_,to,_| to }, s.pieces.map(&:first)+[s.tokens.size]
+      assert_empty s.checkpoints.keys - s.pieces.map { |_,to,_| to }
+    end
   end
 
   def each_storage
@@ -75,83 +94,193 @@ class PromptCacheTest < Minitest::Test
     target = Target.new
     def target.transfer_kv(*) = raise('unexpected KV transfer')
     c = cache(target)
-    assert_equal 0,warm(c,'a',[1,2,3])
+    assert_equal 0,warm(c, [1,2,3])
     target.prefill([3,4,5]) {} # Simulate decoding past the prompt checkpoint.
-    assert_equal 2,warm(c,'a',[1,2,3,4,6,7])
-    assert_equal 5,warm(c,'a',[1,2,3,4,6,7,8])
+    assert_equal 2,warm(c, [1,2,3,4,6,7])
+    assert_equal 5,warm(c, [1,2,3,4,6,7,8])
   ensure
     c&.close
   end
 
-  def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
+  def test_sessions_restore_exact_rows
     each_storage do |storage|
       c = cache(storage: storage)
-      %w[A B C D].each { |k| assert_equal 0,warm(c,k,[1,k.ord,3]) }
-      assert_equal 2,warm(c,'A',[1,'A'.ord,9])
-      assert_equal 0,warm(c,'E',[1,'E'.ord,3])
-      assert_equal 2,warm(c,'C',[1,'C'.ord,3])
-      assert_equal 0,warm(c,'B',[1,'B'.ord,3])
+      %w[A B C D E].each { |k| assert_equal 0,warm(c, [k.ord,2,3]) }
+      %w[A C B E D].each { |k| assert_equal 2,warm(c, [k.ord,2,3]) }
       c
     end
   end
 
-  def test_session_eviction_and_close
-    c = cache(sessions:3)
-    %w[a b c].each { |k| assert_equal 0,warm(c,k,[1,k.ord,3]) }
-    parked = c.instance_variable_get(:@parked)
-    a,b = parked.map(&:kv)
-    assert_equal 2,warm(c,'a',[1,97,4])
-    assert a.closed?
-    refute b.closed?
-    assert_equal 0,warm(c,'d',[5,6,7])
-    assert b.closed?
-    assert_equal 0,warm(c,'b',[1,98,3])
-    files = parked.map(&:kv)
-    c.close
-    assert files.all?(&:closed?)
+  def test_the_session_used_least_recently_goes_first
+    each_storage do |storage|
+      c = cache(storage: storage, ram_mib: 1)
+      # Each takes 8*40000 bytes of K/V and its checkpoints.
+      a, b, d, e = 4.times.map { |i| Array.new(40_000, i) }
+      [a, b, d].each { |ids| assert_equal 0, warm(c, ids) }
+      assert_equal 39_999, warm(c, a)
+      assert_equal 0, warm(c, e)
+      assert_equal 0, warm(c, [9, 9])
+      assert_equal 39_999, warm(c, a)
+      assert_equal 0, warm(c, b)
+      c
+    end
+  end
+
+  # With checkpoints that take most of the budget, the conversations used last
+  # keep more of theirs, and all of them their end.
+  def test_conversations_thin_out_by_a_virtual_clock
+    each_storage do |storage|
+      target = Target.new
+      def target.state_bytes = 100_000
+      def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(100_000, '.')],@tokens.last]
+      def target.kv_bytes(n) = n/1000*8
+      def target.transfer_kv(n,kv,stored_tokens=nil,from:0)
+        stored_tokens ? @rows[from,n-from] = Marshal.load(@kept[kv.first.unpack1('Q')]) : kv << [keep(Marshal.dump(@rows[from...n]))].pack('Q')
+      end
+      def target.keep(rows) = (@kept ||= []).push(rows).size-1
+      c = cache(target, storage: storage)
+      c.instance_variable_set(:@budget, 1_250_000) # 12 checkpoints
+      chats = 5.times.map { |i| Array.new(60_000, i) }
+      chats.each { |ids| assert_equal 0, warm(c, ids) }
+      counts = lambda do
+        sessions = c.instance_variable_get(:@sessions).sort_by(&:used)
+        sessions.map { |s| [s.tokens.first, s.checkpoints.size] } + [[target.tokens.first, c.instance_variable_get(:@checkpoints).size]]
+      end
+      # Worth 5 to 1, 4 to 1, 3 and 2, and 2: between equals, the one used
+      # earlier went.
+      assert_equal [[1,1],[2,2],[3,4],[4,5]], counts.call
+      # Going on with one conversation does not age the others.
+      before = counts.call.first(3)
+      5.times { |i| warm(c, target.tokens + [9, i]) }
+      assert_equal before, counts.call.first(3)
+      assert_equal 59_999, warm(c, chats[1])
+      c
+    end
+  end
+
+  def test_checkpoints_by_importance
+    order = Citri::PromptCache.by_importance([8192, 24_576, 40_960, 49_152, 58_880, 59_999])
+    assert_equal [59_999, 58_880, 49_152, 40_960, 24_576, 8192], order
+    assert_equal [5], Citri::PromptCache.by_importance([5])
+  end
+
+  # Two conversations after the same beginning, as of two agents.
+  def test_a_shared_beginning_is_stored_and_moved_once
+    each_storage do |storage|
+      target = Target.new
+      c = cache(target, storage: storage)
+      system = Array.new(30_000, 1)
+      a, b = system+Array.new(3000, 2), system+Array.new(3000, 3)
+      assert_equal 0, warm(c, a)
+      assert_equal 24_576, warm(c, b)
+      # The first session's K/V went to host memory whole, and nothing back.
+      assert_equal a.size-1, target.moved
+      assert_equal a.size-1, warm(c, a+[4])
+      # The second one saves and the first one loads only what follows.
+      assert_equal (a.size-1)+2*(a.size-1-24_576), target.moved
+      kv = c.instance_variable_get(:@sessions).concat([]).flat_map(&:pieces).map(&:last).uniq(&:object_id).sum(&:bytes)
+      assert_equal 8*(b.size-1), kv
+      c
+    end
+  end
+
+  # Two conversations, each larger than half the budget.
+  def test_large_conversations_alternate
+    each_storage do |storage|
+      c = cache(storage: storage, ram_mib: 1)
+      a, b = Array.new(80_000, 1), Array.new(80_000, 2)
+      assert_equal 0, warm(c, a)
+      assert_equal 0, warm(c, b)
+      3.times { [a, b].each { |ids| assert_equal 79_999, warm(c, ids) } }
+      c
+    end
+  end
+
+  def test_a_new_reply_replaces_the_old_one
+    target = Target.new
+    c = cache(target, storage: :ram)
+    warm(c, [1,2,3,4])
+    target.prefill([4,5,6]) {} # a reply
+    assert_equal 3, warm(c, [1,2,3,4])
+    target.prefill([4,7,8]) {} # another
+    assert_equal 3, warm(c, [1,2,3,4,9])
+    assert_empty c.instance_variable_get(:@sessions)
+    # An edit before the prompt's end leaves a conversation that may go on.
+    assert_equal 0, warm(c, [1,5,3,4])
+    assert_equal 1, c.instance_variable_get(:@sessions).size
+  ensure
+    c&.close
+  end
+
+  # Conversations that grow, fork, get edited and return, against rows that
+  # the target checks at every step (Target#rewind and #prefill).
+  def test_random_conversations
+    each_storage do |storage|
+      rng = Random.new(5)
+      target = Target.new
+      c = cache(target, storage: storage, ram_mib: 2)
+      c.instance_variable_set(:@budget, 900_000)
+      chats = [[0]]
+      hits = 0
+      400.times do
+        ids = chats.sample(random: rng).dup
+        ids = ids.first(1+rng.rand(ids.size)) if rng.rand < 0.3
+        ids += Array.new(1+rng.rand(rng.rand < 0.3 ? 12_000 : 200)) { rng.rand(1000) }
+        ids = ids.first(50_000)
+        hits += 1 if warm(c, ids, reuse: rng.rand > 0.05).positive?
+        assert_equal ids[0...-1], target.tokens
+        assert_equal target.tokens, target.instance_variable_get(:@rows).first(target.position)
+        target.prefill(ids.last(1)+Array.new(rng.rand(300)) { rng.rand(1000) }) {}
+        chats << target.tokens.dup
+        chats.shift if chats.size > 12
+        assert_operator c.instance_variable_get(:@blocks).bytes, :<=, 900_000
+      end
+      assert_operator hits, :>, 200
+      c
+    end
   end
 
   def test_branch_uses_valid_checkpoint_and_discards_abandoned_suffix
     each_storage do |storage|
       c = cache(storage: storage)
       ids = (0...17000).to_a
-      assert_equal 0,warm(c,nil,ids)
+      assert_equal 0,warm(c, ids)
       edit = ids.dup
       edit[12000] = -1
-      assert_equal 8192,warm(c,nil,edit)
-      assert_equal edit.size-1,warm(c,nil,edit)
-      assert_equal 0,warm(c,nil,edit,reuse:false)
+      assert_equal 8192,warm(c, edit)
+      assert_equal edit.size-1,warm(c, edit)
+      assert_equal 0,warm(c, edit,reuse:false)
       c
     end
   end
 
   def test_shared_checkpoint_survives_unkeyed_branch
     each_storage do |storage|
-      c = cache(storage: storage, sessions:2)
+      c = cache(storage: storage)
       a = Array.new(20000,1)
       b = Array.new(20000,2)
       b[0,9000] = a.first(9000)
-      assert_equal 0,warm(c,nil,a)
-      assert_equal 8192,warm(c,nil,b)
-      assert_equal 19999,warm(c,nil,a)
-      assert_equal 19999,warm(c,nil,b)
-      assert_equal 8192,warm(c,nil,a.first(10000))
+      assert_equal 0,warm(c, a)
+      assert_equal 8192,warm(c, b)
+      assert_equal 19999,warm(c, a)
+      assert_equal 19999,warm(c, b)
+      assert_equal 8192,warm(c, a.first(10000))
       c
     end
   end
 
   def test_partial_resume_keeps_parked_tail_for_full_return
     each_storage do |storage|
-      c = cache(storage: storage, sessions: 4)
+      c = cache(storage: storage)
       a = Array.new(20000,1)
       b = Array.new(20000,2)
-      assert_equal 0,warm(c,nil,a)
-      assert_equal 0,warm(c,nil,b)
+      assert_equal 0,warm(c, a)
+      assert_equal 0,warm(c, b)
       # Shorter branch sharing a prefix partially resumes parked a...
-      assert_equal 8192,warm(c,nil,a.first(10000))
-      assert_equal 19999,warm(c,nil,b)
+      assert_equal 8192,warm(c, a.first(10000))
+      assert_equal 19999,warm(c, b)
       # ...and the full a history must still hit, not re-prefill.
-      assert_equal 19999,warm(c,nil,a)
+      assert_equal 19999,warm(c, a)
       c
     end
   end
@@ -159,92 +288,57 @@ class PromptCacheTest < Minitest::Test
   def test_zero_host_budget_retains_only_live_state
     each_storage do |storage|
       c = cache(storage: storage, ram_mib:0)
-      assert_equal 0,warm(c,'A',[1,2,3])
-      assert_equal 2,warm(c,'A',[1,2,3,4])
-      assert_equal 0,warm(c,'B',[1,2,3])
-      assert_equal 0,warm(c,'A',[1,2,3])
+      assert_equal 0,warm(c, [1,2,3])
+      assert_equal 2,warm(c, [1,2,3,4])
+      assert_equal 0,warm(c, [5,2,3])
+      assert_equal 0,warm(c, [1,2,3])
       c
     end
-  end
-
-  def test_parked_kv_counts_toward_budget
-    c = cache(ram_mib:1)
-    ids = Array.new(40000,1)
-    %w[a b c].each { |k| assert_equal 0,warm(c,k,ids) }
-    assert_equal ['b'],c.instance_variable_get(:@parked).map(&:key)
-    assert_equal 39999,warm(c,'b',ids)
-    assert_equal 0,warm(c,'a',ids)
-  ensure
-    c&.close
   end
 
   def test_automatic_restore_of_a_parked_unkeyed_sequence
     each_storage do |storage|
       c = cache(storage: storage)
-      assert_equal 0,warm(c,nil,[1,2,3,4])
-      assert_equal 0,warm(c,nil,[5,6,7,8])
-      assert_equal 3,warm(c,nil,[1,2,3,9])
+      assert_equal 0,warm(c, [1,2,3,4])
+      assert_equal 0,warm(c, [5,6,7,8])
+      assert_equal 3,warm(c, [1,2,3,9])
       c
     end
   end
 
-  def test_file_is_unlinked_and_slots_are_reused
-    spill = Citri::SpillFile.new(8)
+  def test_file_is_unlinked_and_space_is_reused
+    spill = Citri::SpillFile.new
     assert_empty Dir.glob(File.join(Dir.tmpdir, "citri-#{Process.pid}-*"))
     a = spill.store(['abc','defgh'])
     b = spill.store(['12345678'])
+    d = spill.store(['tail'])
+    assert_equal [0, 8, 16], [a, b, d]
     assert_equal ['abc','defgh'], spill.load(a,[3,5])
-    assert_equal ['12345678'], spill.load(b,[8])
-    spill.release(a)
-    assert_equal a, spill.store(['zzzzzzzz'])
-    assert_equal ['zzzzzzzz'], spill.load(a,[8])
+    spill.release(a, 8)
+    assert_equal 0, spill.store(['zz'])
+    assert_equal 2, spill.store(['yyy'])
+    spill.release(b, 8)
+    # 5...16 is one free extent now.
+    assert_equal 5, spill.store(['x'*11])
+    assert_equal ['tail'], spill.load(d,[4])
+    spill.release(d, 4)
+    assert_equal 16, spill.store(['longer than before'])
   ensure
     spill&.close
   end
 
-  def test_target_and_draft_share_one_checkpoint_slot
-    target = Struct.new(:state_bytes,:snapshot).new(8,[['abcd','efgh'],[9,8,7]])
-    draft = Struct.new(:state_bytes,:snapshot).new(6,[['ij','klmn'],[7,19]])
-    c = Cache.new(target, 4096, storage: :file)
-    c.instance_variable_set(:@target,target)
-    c.instance_variable_set(:@drafter,draft)
-    c.send(:checkpoint,19)
-    entry = c.instance_variable_get(:@checkpoints).fetch(19)
-    assert_equal 'abcdefghijklmn',c.instance_variable_get(:@spill).instance_variable_get(:@io).pread(14,0)
-    assert_equal [target.snapshot,draft.snapshot],c.send(:saved_state,entry)
-  ensure
-    c&.close
-  end
-
-  def test_checkpoints_round_trip_through_the_file
-    target = Struct.new(:position) do
-      def state_bytes = 32
-      def snapshot = [[format('%032d',position)], "history #{position}"]
-    end.new
-    c = cache(target)
-    c.instance_variable_set(:@target,target)
-    [8192, 16384, 20000].each do |pos|
-      target.position = pos
-      c.send(:checkpoint, pos)
+  def test_blocks_are_freed_with_the_last_reference
+    [true, false].each do |file|
+      blocks = Citri::Blocks.new(file)
+      snapshots = [[['abcd','efgh'],[9,8,7]], [['ij','klmn'],[7,19]]]
+      block = blocks.add(14, snapshots)
+      blocks.retain(block)
+      blocks.release(block)
+      assert_equal [14, snapshots], [blocks.bytes, blocks.read(block)]
+      blocks.release(block)
+      assert_equal 0, blocks.bytes
+      blocks.close
     end
-    table = c.instance_variable_get(:@checkpoints)
-    # Only the newest position survives among non-multiples of the spacing.
-    assert_equal [8192, 16384, 20000], table.keys
-    table.each do |pos, entry|
-      assert_equal [[[format('%032d', pos)], "history #{pos}"]], c.send(:saved_state, entry)
-    end
-    # A newer non-multiple replaces 20000 and reuses its slot.
-    slot = table[20000].first.first
-    target.position = 24000
-    c.send(:checkpoint, 24000)
-    table = c.instance_variable_get(:@checkpoints)
-    assert_equal [8192, 16384, 24000], table.keys
-    assert_equal slot, table[24000].first.first
-    assert_equal [format('%032d', 24000)], c.send(:saved_state, table[24000]).first.first
-    # Rewinding to the start finds no checkpoint and resets the target.
-    assert_equal [], c.send(:saved_state, table[0])
-  ensure
-    c&.close
   end
 
   # Checkpoints thin out with distance from the tail. The kept set stays valid
@@ -277,8 +371,8 @@ class PromptCacheTest < Minitest::Test
     each_storage do |storage|
       c = cache(storage: storage)
       ids = Array.new(64_668, 1)
-      assert_equal 0, warm(c, 'same', ids)
-      assert_equal ids.length - 1, warm(c, 'same', ids + Array.new(83, 2))
+      assert_equal 0, warm(c, ids)
+      assert_equal ids.length - 1, warm(c, ids + Array.new(83, 2))
       c
     end
   end
@@ -291,7 +385,7 @@ class PromptCacheTest < Minitest::Test
         4.times do |i|
           ids = prefix + Array.new(16, i)
           expected = i.zero? ? 0 : ((n - 1 - 128) / 512) * 512
-          assert_equal expected, warm(c, 'same', ids)
+          assert_equal expected, warm(c, ids)
         end
       end
       c
@@ -302,24 +396,15 @@ class PromptCacheTest < Minitest::Test
     each_storage do |storage|
       c = cache(storage: storage)
       ids = Array.new(12_002, 1)
-      warm(c, 'same', ids)
+      warm(c, ids)
       ids[-20] = 2
-      assert_equal 8192, warm(c, 'same', ids)
+      assert_equal 8192, warm(c, ids)
       long = Array.new(20_748, 1)
-      warm(c, 'same', long)
+      warm(c, long)
       long[100] = 2
-      assert_equal 0, warm(c, 'same', long)
-      assert_equal 0, warm(c, 'same', long, reuse: false)
+      assert_equal 0, warm(c, long)
+      assert_equal 0, warm(c, long, reuse: false)
       c
-    end
-  end
-
-  # A target whose K/V files may be named and hold more after the K/V, as a
-  # saved session does; the engines read their K/V from offset 0.
-  class SessionTarget < Target
-    def transfer_kv(n,kv,stored_tokens=nil)
-      return super if kv.is_a?(Array) || !stored_tokens
-      @rows = kv.pread(kv_bytes(n),0).unpack('Q*')
     end
   end
 
@@ -331,23 +416,23 @@ class PromptCacheTest < Minitest::Test
     Dir.mktmpdir do |dir|
       each_storage do |storage|
         ids = (1..20_000).to_a
-        a = SessionCache.new(SessionTarget.new, storage: storage)
+        a = SessionCache.new(Target.new, storage: storage)
         a.fingerprint = 'model 1'
-        warm(a, 'chat', ids)
+        warm(a, ids)
         path = File.join(dir, "chat-#{storage}")
         tokens, bytes = a.save_session(path)
         assert_equal ids.size - 1, tokens
         assert_equal bytes, File.size(path)
         a.close
-        b = SessionCache.new(SessionTarget.new, storage: storage)
+        b = SessionCache.new(Target.new, storage: storage)
         b.fingerprint = 'model 1'
-        warm(b, 'other', [7, 8, 9])
+        warm(b, [7, 8, 9])
         assert_equal [ids.size - 1, bytes], b.restore_session(path)
         # The live session continues where it was saved, and its checkpoints
         # still serve a rewind; the replaced session was parked.
-        assert_equal ids.size - 1, warm(b, 'chat', ids + [5])
-        assert_equal 8192, warm(b, 'chat', ids.first(9000) + [1, 2, 3])
-        assert_equal 2, warm(b, 'other', [7, 8, 9])
+        assert_equal ids.size - 1, warm(b, ids + [5])
+        assert_equal 8192, warm(b, ids.first(9000) + [1, 2, 3])
+        assert_equal 2, warm(b, [7, 8, 9])
         b
       end
     end
@@ -355,21 +440,21 @@ class PromptCacheTest < Minitest::Test
 
   def test_restoring_a_session_checks_the_engine
     Dir.mktmpdir do |dir|
-      a = SessionCache.new(SessionTarget.new, storage: :ram)
+      a = SessionCache.new(Target.new, storage: :ram)
       a.fingerprint = 'model 1'
-      warm(a, nil, [1, 2, 3])
+      warm(a, [1, 2, 3])
       path = File.join(dir, 's')
       a.save_session(path)
-      b = SessionCache.new(SessionTarget.new, storage: :ram)
+      b = SessionCache.new(Target.new, storage: :ram)
       b.fingerprint = 'model 2'
-      warm(b, nil, [4, 5])
+      warm(b, [4, 5])
       assert_raises(ArgumentError) { b.restore_session(path) }
       assert_equal [4, 5].first(1), b.instance_variable_get(:@target).tokens
       File.write(path, 'not a session')
       b.fingerprint = 'model 1'
       assert_raises(ArgumentError) { b.restore_session(path) }
-      plain = cache(SessionTarget.new, storage: :ram)
-      warm(plain, nil, [1, 2])
+      plain = cache(Target.new, storage: :ram)
+      warm(plain, [1, 2])
       assert_raises(ArgumentError) { plain.save_session(path) }
     end
   end

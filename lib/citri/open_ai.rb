@@ -29,7 +29,7 @@ module Citri
 
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :cache_key, :reuse, keyword_init: true)
+    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n
@@ -183,7 +183,7 @@ module Citri
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  # The server has one model, so any model name selects it, as in
                  # llama-server; many clients send a fixed name.
-                 return completion(data, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'])
+                 return completion(data, route == '/v1/chat/completions')
                else return openai_error(404, 'Unknown endpoint')
                end
       return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -233,7 +233,7 @@ module Citri
        [JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})]]
     end
 
-    def completion(data, chat, conversation_id)
+    def completion(data, chat)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -261,11 +261,11 @@ module Citri
       raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
-      cache_key = data.fetch('prompt_cache_key',conversation_id)
-      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      # The prompt cache goes by the prompt alone, so prompt_cache_key has no effect.
+      raise ArgumentError, 'prompt_cache_key must be a string' unless [NilClass, String].include?(data['prompt_cache_key'].class)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, cache_key: cache_key, reuse: reuse)
+      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse)
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
