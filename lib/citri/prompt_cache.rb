@@ -1,6 +1,7 @@
 require 'tmpdir'
 require_relative 'cancelled'
 require_relative 'session_file'
+require_relative 'turns'
 
 module Citri
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -131,6 +132,10 @@ module Citri
   # The device's token history describes the K/V actually written there,
   # including any accepted draft tokens.
   #
+  # Requests may take turns (parallel). Each runs in turn { ... }, and calls
+  # pause where another one may go on: then its conversation is saved as a
+  # session that stays until the turn is back, and restored.
+  #
   # An engine subclasses it. bind(sampling, prompt_tokens) builds the graphs
   # for a request and sets @target, and @drafter if there is one; it can
   # call park and release_graph first. prefill_segment(ids, pos, stop,
@@ -167,21 +172,31 @@ module Citri
     SPACING = 8192
     # checkpoints: blocks by position, the last one at the end of tokens.
     # pieces: [from, to, block], from 0 to the end of tokens.
-    # used: when the virtual clock says it was used.
-    Session = Struct.new(:tokens, :checkpoints, :pieces, :used)
+    # used: when the virtual clock says it was used. paused: whether a request
+    # that waits for its turn goes on from its end.
+    Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :paused)
     attr_reader :cached_tokens
 
-    def initialize(capacity, ram_mib: 1024, storage: :ram)
+    def initialize(capacity, ram_mib: 1024, storage: :ram, parallel: 1)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
       @budget = ram_mib*1024**2
       @blocks = Blocks.new(@file_backed)
+      @turns = Turns.new(parallel)
       @sessions = []
       @clock = @used = 0 # now, and when the live conversation came
       @checkpoints, @pieces = {}, []
       @prompt_end = 0
       @capacity = capacity
     end
+
+    # Runs the block when it is this request's turn. Everything that uses the
+    # device or the cache runs in it.
+    def turn(&) = @turns.run(&)
+
+    # The requests that can take turns, and how many do.
+    def places = @turns.places
+    def busy = @turns.busy
 
     # Writes the live session (its K/V, state and checkpoints) to path, for
     # restore_session, possibly in another process. Needs a fingerprint
@@ -227,6 +242,7 @@ module Citri
         evict_for(points.size*state_bytes)
         @checkpoints = points.to_h { |position, snapshots| [position, @blocks.add(state_bytes, snapshots)] }
         @prompt_end = @checkpoints.keys.max || tokens.size
+        @saved = false
         [tokens.size, io.size]
       end
     end
@@ -250,6 +266,7 @@ module Citri
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
       trim_pieces(position)
+      @saved = false
       @prompt_end = boundary
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
@@ -282,7 +299,7 @@ module Citri
         return
       end
       decode(ids, boundary, limit, sampling, seed, timings, &emit)
-    rescue Cancelled
+    rescue Cancelled, Lost
       raise
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
@@ -290,7 +307,51 @@ module Citri
       raise
     end
 
+    # The device state went while the request waited for its turn.
+    class Lost < StandardError; end
+
     private
+
+    # Lets another request go on if one waits and the slice is over: between
+    # prefill batches or decoding rounds, where the target's tokens are all
+    # that the conversation has on the device. Does nothing when the
+    # conversation cannot be saved within the budget.
+    def pause(timings = nil)
+      return unless @turns.due?
+      timings ? timings.excluded { pass_turn } : pass_turn
+    end
+
+    def pass_turn
+      join_pending_snapshot
+      size = @target.tokens.size
+      extra = !@checkpoints.key?(size)
+      session = park or return
+      session.paused = true
+      # Only the session needs the checkpoint here.
+      @blocks.release(@checkpoints.delete(size)) if extra
+      @saved = true
+      state, target = request_state, @target
+      begin
+        @turns.pass
+        raise Lost, 'the device state was lost' unless @target.equal?(target)
+        park(moving(session), [session.checkpoints[size]])
+        resume(session,size)
+      ensure
+        session.paused = false
+      end
+      discard(session)
+      @blocks.release(@checkpoints.delete(size)) if extra
+      @saved = false
+      self.request_state = state
+      evict_for(0)
+    end
+
+    # What belongs to the request beside its conversation.
+    REQUEST_STATE = %i[@prompt_end @used @cached_tokens @checkpoint_boundary @checkpoint_start @checkpoint_plan @question_edge].freeze
+    def request_state = REQUEST_STATE.to_h { |name| [name, instance_variable_get(name)] }
+    def request_state=(state)
+      state.each { |name, value| instance_variable_set(name, value) }
+    end
 
     def prepare_sampling(sampling, _ids) = sampling
     def begin_prompt; end
@@ -300,6 +361,7 @@ module Citri
       join_pending_snapshot
       release_device
       @configuration = @target = @drafter = nil
+      @saved = false # whether the live conversation is a session as it is
       self.checkpoints = {}
       trim_pieces(0)
     end
@@ -383,25 +445,22 @@ module Citri
       # From the last prompt's end on, the same conversation goes on, with
       # another reply or without the reasoning of the last one. Otherwise its
       # continuation is still to be expected.
-      return position unless best || (position < live.size && position < @prompt_end)
+      return position unless best || @saved || (position < live.size && position < @prompt_end)
       @clock += 1
       needed = [(best ? best.checkpoints : @checkpoints)[position]]
-      moving = 0
-      if best
-        needed << best.checkpoints[best.tokens.size]
-        if position == best.tokens.size
-          best.used = @clock
-          # It moves to the device: its K/V in host memory may go as soon as it
-          # is there.
-          moving = best.pieces.map(&:last).select { |block| block.refs == 1 }.sum(&:bytes)
-        end
-      end
-      park(moving, needed)
+      whole = best && position == best.tokens.size && !best.paused
+      needed << best.checkpoints[best.tokens.size] if best
+      best.used = @clock if whole
+      park(whole ? moving(best) : 0, needed)
       resume(best,position) if best
       @used = @clock
       evict_for(0, needed: [@checkpoints[position]])
       position
     end
+
+    # The bytes that are free once the session is on the device: its K/V in
+    # host memory may go then.
+    def moving(session) = session.pieces.map(&:last).select { |block| block.refs == 1 }.sum(&:bytes)
 
     def resume(session,position)
       pieces = session.pieces.select { |_,to,_| to <= position }
@@ -420,7 +479,7 @@ module Citri
       restore(position)
     ensure
       # A session that ids leave before its end stays.
-      discard(session) if position == session.tokens.size
+      discard(session) if position == session.tokens.size && !session.paused
     end
 
     def state_bytes = states.sum(&:state_bytes)
@@ -459,6 +518,7 @@ module Citri
       end
       @sessions.each { |session| count.call(session.checkpoints, session.tokens.size, session.used) }
       count.call(@checkpoints, head, @used) if head
+      needed += @sessions.select(&:paused).map { |session| session.checkpoints[session.tokens.size] }
       worth.reject { |block,_| needed.include?(block) }.min_by(&:last)&.first
     end
 
@@ -475,13 +535,19 @@ module Citri
     end
 
     # Keeps the conversation on the device as a session, if the budget allows.
-    # It stays the live one, sharing the session's blocks. moving: bytes in
+    # It stays the live one, sharing the session's blocks, and returns the
+    # session. moving: bytes in
     # use that are about to be freed. needed: checkpoints that must stay.
     def park(moving = 0, needed = [])
+      return if @saved
       join_pending_snapshot
       tokens = @target.tokens
       trim_pieces(tokens.size)
       return if tokens.empty?
+      # Save the last piece anew if it can be longer now, for few pieces.
+      while @pieces.last&.last&.refs == 1 && saved_kv < tokens.size && saved_kv % SPACING != 0 && !@checkpoints.key?(saved_kv)
+        @blocks.release(@pieces.pop.last)
+      end
       return if @target.kv_bytes(tokens.size)+state_bytes > @budget
       bytes = @target.kv_bytes(tokens.size)-@target.kv_bytes(saved_kv)-moving
       bytes += state_bytes unless @checkpoints[tokens.size]
@@ -499,10 +565,11 @@ module Citri
       @checkpoints[tokens.size] ||= snapshot
       # A session that this one continues has nothing more to offer.
       @sessions.select { |old| old.tokens.size <= tokens.size && old.tokens == tokens.first(old.tokens.size) }
-               .each { |old| discard(old) unless needed.any? { |block| old.checkpoints.value?(block) } }
+               .each { |old| discard(old) unless old.paused || needed.any? { |block| old.checkpoints.value?(block) } }
       session = Session.new(tokens.dup, @checkpoints.dup, @pieces.dup, @used)
       (session.pieces.map(&:last)+session.checkpoints.values).each { |block| @blocks.retain(block) }
       @sessions << session
+      session
     end
 
     # The gap between neighboring checkpoints may grow with their distance from
@@ -573,7 +640,7 @@ module Citri
         return
       end
       self.checkpoints = kept
-      evict_for(bytes, head: position)
+      return unless evict_for(bytes, head: position)
       @checkpoints[position] = snapshot(defer: true)
     end
   end

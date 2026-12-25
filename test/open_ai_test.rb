@@ -178,7 +178,6 @@ class OpenAITest < Minitest::Test
     socket.define_singleton_method(:close) { }
     quiet { body.call(socket) }
     assert_equal 2, writes
-    refute Citri::OpenAI::SLOT.locked?
   end
 
   def test_server_routes_api_and_ui_files
@@ -299,6 +298,7 @@ class OpenAITest < Minitest::Test
   # The cache side of the slot actions, recording what the server asked.
   class SlotCache
     attr_reader :calls
+    def turn = yield
     def initialize = @calls = []
     def fingerprint = 'fake'
     def save_session(path) = (@calls << [:save, path]; [12, 345])
