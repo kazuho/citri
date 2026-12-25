@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require_relative '../lib/citri/prompt_cache'
+require_relative '../lib/citri/open_ai'
 
 class PromptCacheTest < Minitest::Test
   # The smallest engine: bind keeps one target; prefill writes its rows.
@@ -159,16 +160,16 @@ class PromptCacheTest < Minitest::Test
   end
 
   # Prefills 512 tokens at a time and decodes tokens that depend on all rows
-  # before them, pausing wherever it may.
+  # before them, yielding wherever it may.
   class TurnCache < Cache
-    attr_reader :pauses
+    attr_reader :switches
 
     private
 
     def prefill_segment(ids, pos, stop, timings)
       (pos...stop).step(512) do |at|
         super(ids, at, [at+512, stop].min, timings)
-        pause(timings)
+        yield_generation
       end
     end
 
@@ -178,28 +179,43 @@ class PromptCacheTest < Minitest::Test
         @target.prefill([token]) {}
         rows = @target.instance_variable_get(:@rows).first(@target.position)
         yield token = (rows.sum*31 + rows.last*7 + rows.size) % 1009
-        pause
+        yield_generation
       end
     end
 
-    def pass_turn
-      @pauses = @pauses.to_i+1
+    def switch_generation
+      @switches = @switches.to_i+1
       super
     end
   end
 
-  def turns(slice, places) = Citri::Turns.new(places, slice: slice)
+  def slice(c, seconds) = c.instance_variable_set(:@gpu, Citri::GPULock.new(slice: seconds))
 
-  # Runs the blocks on threads that all wait for the turn before one starts.
+  # Runs the blocks on threads that all wait for the GPU before one starts.
   def together(c, count)
     gate = Queue.new
-    holder = Thread.new { c.turn { gate.pop } }
-    sleep 0.001 until c.busy == 1
+    holder = Thread.new { c.instance_variable_get(:@gpu).synchronize { gate.pop } }
+    sleep 0.001 until holder.stop?
     threads = Array.new(count) { |i| Thread.new { yield i } }
     sleep 0.001 until threads.all?(&:stop?)
     gate << true
     holder.join
     threads.map(&:value)
+  end
+
+  # Each request keeps its own settings and timings.
+  def test_a_request_that_goes_on_is_bound_again
+    c = TurnCache.new(Target.new, storage: :ram)
+    slice(c, 0)
+    bound = nil
+    c.define_singleton_method(:bind) { |sampling, size| bound = [sampling, size]; super(sampling, size) }
+    timings = Array.new(3) { Citri::OpenAI::Timings.new }
+    together(c, 3) do |i|
+      c.generate([i]*(1000+i), 20, sampling: i, seed: 1, reuse: true, timings: timings[i]) { assert_equal [i, 999+i], bound }
+    end
+    assert_equal [1000, 1001, 1002], timings.map { |t| t.instance_variable_get(:@prompt_n) }
+  ensure
+    c&.close
   end
 
   def test_requests_in_turns_reply_as_alone
@@ -214,14 +230,13 @@ class PromptCacheTest < Minitest::Test
         alone = prompts.map { |ids| TurnCache.new(Target.new, storage: :ram, ram_mib: 0).then { |c| reply.(c, ids) } }
         c = TurnCache.new(Target.new, storage: storage)
         c.instance_variable_set(:@budget, budget)
-        c.instance_variable_set(:@turns, turns(0, 5))
+        slice(c, 0)
         replies = together(c, prompts.size) do |i|
-          c.turn { reply.(c, prompts[i]).tap { assert_equal prompts[i].size, c.instance_variable_get(:@prompt_end)+1 } }
+          reply.(c, prompts[i])
         end
         assert_equal alone, replies
         assert_operator c.instance_variable_get(:@blocks).bytes, :<=, budget
-        assert_operator c.pauses, :>, 100 unless budget.zero?
-        assert_equal 0, c.busy
+        assert_operator c.switches, :>, 100 unless budget.zero?
         assert c.instance_variable_get(:@sessions).none?(&:paused)
         verify(c)
         c.close
@@ -232,17 +247,17 @@ class PromptCacheTest < Minitest::Test
 
   def test_a_cancelled_request_leaves_the_others_alone
     c = TurnCache.new(Target.new, storage: :ram)
-    c.instance_variable_set(:@turns, turns(0, 4))
+    slice(c, 0)
     prompts = Array.new(4) { |i| Array.new(3000, i+1) }
     alone = prompts.map { |ids| [].tap { |out| TurnCache.new(Target.new, storage: :ram).generate(ids, 40, sampling: nil, seed: 1, reuse: true) { |t| out << t } } }
     replies = together(c, 4) do |i|
       out = []
-      c.turn { c.generate(prompts[i], 40, sampling: nil, seed: 1, reuse: true) { |t| i == 1 && out.size == 9 ? raise(Citri::Cancelled) : out << t } }
+      c.generate(prompts[i], 40, sampling: nil, seed: 1, reuse: true) { |t| i == 1 && out.size == 9 ? raise(Citri::Cancelled) : out << t }
       out
     rescue Citri::Cancelled
       :cancelled
     end
-    assert_operator c.pauses, :>, 50
+    assert_operator c.switches, :>, 50
     assert_equal :cancelled, replies.delete_at(1)
     alone.delete_at(1)
     assert_equal alone, replies
@@ -253,27 +268,24 @@ class PromptCacheTest < Minitest::Test
 
   def test_lost_device_state_fails_only_those_that_were_running
     c = TurnCache.new(Target.new, storage: :ram)
-    c.instance_variable_set(:@turns, turns(0, 2))
+    slice(c, 0)
     started = Queue.new
     waiting = Thread.new do
-      c.turn { c.generate([1]*600, 50, sampling: nil, seed: 1, reuse: true) { started << true; sleep 0.002 } }
+      c.generate([1]*600, 50, sampling: nil, seed: 1, reuse: true) { started << true; sleep 0.002 }
       :done
     rescue Citri::PromptCache::Lost
       :lost
     end
     started.pop
     failed = Thread.new do
-      c.turn do
-        c.instance_variable_set(:@fake, Target.new)
-        c.generate([2]*600, 5, sampling: nil, seed: 1, reuse: true) { raise 'dispatch failed' }
-      end
+      c.instance_variable_set(:@fake, Target.new)
+      c.generate([2]*600, 5, sampling: nil, seed: 1, reuse: true) { raise 'dispatch failed' }
     rescue RuntimeError => e
       e.message
     end
     assert_equal ['dispatch failed', :lost], [failed.value, waiting.value]
-    assert_equal 0, c.busy
     out = []
-    c.turn { c.generate([1]*600, 5, sampling: nil, seed: 1, reuse: true) { |t| out << t } }
+    c.generate([1]*600, 5, sampling: nil, seed: 1, reuse: true) { |t| out << t }
     assert_equal 5, out.size
     verify(c)
   ensure

@@ -167,11 +167,10 @@ class OpenAITest < Minitest::Test
     assert_match(/data: \[DONE\]\n\n\z/, body)
   end
 
-  # Only an engine that says it is ready gets several requests at a time.
-  def test_requests_run_one_at_a_time_unless_the_engine_is_concurrent
-    [false, true].each do |concurrent|
+  def test_parallel_limits_the_requests_that_run
+    [1, 2].each do |parallel|
       engine = Engine.new(pieces: %w[a])
-      engine.define_singleton_method(:concurrent?) { true } if concurrent
+      engine.define_singleton_method(:parallel) { parallel } if parallel > 1
       running, most, lock = 0, 0, Mutex.new
       engine.define_singleton_method(:complete) do |*args, &emit|
         lock.synchronize { most = [most, running += 1].max }
@@ -180,8 +179,8 @@ class OpenAITest < Minitest::Test
       ensure
         lock.synchronize { running -= 1 }
       end
-      quiet { Array.new(3) { Thread.new { post(engine, '/v1/completions', prompt: 'x') } }.each(&:join) }
-      assert_equal concurrent ? 3 : 1, most
+      quiet { Array.new(4) { Thread.new { post(engine, '/v1/completions', prompt: 'x') } }.each(&:join) }
+      assert_equal parallel, most
     end
   end
 
@@ -316,7 +315,6 @@ class OpenAITest < Minitest::Test
   # The cache side of the slot actions, recording what the server asked.
   class SlotCache
     attr_reader :calls
-    def turn = yield
     def initialize = @calls = []
     def fingerprint = 'fake'
     def save_session(path) = (@calls << [:save, path]; [12, 345])
@@ -348,6 +346,30 @@ class OpenAITest < Minitest::Test
     assert_equal 400, slots.('/slots/0?action=erase', {'filename' => 'kept'})[0]
     assert_equal 400, slots.('/slots/1?action=save', {'filename' => 'kept'})[0]
     assert_equal 405, get(engine, '/slots/0')[0]
+  end
+
+  # Whatever parallel is, there is one slot, and saving waits until no request
+  # runs.
+  def test_saving_waits_for_the_requests_that_run
+    engine = Engine.new(pieces: %w[a])
+    log, gate = [], Queue.new
+    engine.define_singleton_method(:parallel) { 2 }
+    engine.define_singleton_method(:complete) { |*args, &emit| gate.pop; super(*args, &emit).tap { log << :replied } }
+    cache = SlotCache.new
+    cache.define_singleton_method(:save_session) { |_| log << :saved; [1, 2] }
+    engine.define_singleton_method(:prompt_cache) { cache }
+    engine.slot_save_path = '/sessions'
+    slots = -> { JSON.parse(get(engine, '/slots')[2].join).map { |slot| slot['is_processing'] } }
+    assert_equal [false], slots.call
+    waiting = ->(&run) { Thread.new(&run).tap { |thread| sleep 0.001 until thread.stop? } }
+    quiet do
+      threads = 2.times.map { waiting.call { post(engine, '/v1/completions', prompt: 'x') } }
+      threads << waiting.call { post(engine, '/slots/0?action=save', {'filename' => 'kept'}) }
+      assert_equal [[true], []], [slots.call, log]
+      2.times { gate << true }
+      threads.each(&:join)
+    end
+    assert_equal [%i[replied replied saved], [false]], [log, slots.call]
   end
 
   def test_local_client_reads_streamed_and_buffered_replies

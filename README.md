@@ -41,7 +41,7 @@ An engine is a Rack application. `include Citri::OpenAI` handles routing, JSON, 
 
 `Citri::HFCache.fetch(repo, path)` returns a Hugging Face Hub file, as llama.cpp fetches one: as of the commit `main` points to, from the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME`, `~/.cache/huggingface/hub`), downloading and resuming as needed. When the Hub is unreachable, or with `HF_HUB_OFFLINE=1`, it uses the cache. Engines name their presets' files with it.
 
-`Citri::PromptCache` keeps one conversation on the device and others in RAM or an unlinked spill file, and matches prefixes. Conversations with the same beginning share its checkpoints and K/V. Requests can take turns on the device: an engine runs each in `turn { ... }` and calls `pause` between batches and decoding rounds. The engine subclasses it to bind its graphs, prefill and decode. Its target and any drafter save and restore their state as opaque `[parts, meta]` snapshots.
+`Citri::PromptCache` keeps one conversation on the device and others in RAM or an unlinked spill file, and matches prefixes. Conversations with the same beginning share its checkpoints and K/V. Requests run one at a time, or take turns if the engine sets `parallel` and calls `yield_generation` between batches and decoding rounds. The engine subclasses it to bind its graphs, prefill and decode. Its target and any drafter save and restore their state as opaque `[parts, meta]` snapshots.
 
 The [API documentation](https://rubydoc.info/gems/citri) lists the methods each provides and expects; it is generated from the comments in [`lib/citri`](lib/citri).
 

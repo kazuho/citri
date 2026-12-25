@@ -2,6 +2,7 @@ require 'json'
 require 'uri'
 require 'securerandom'
 require_relative 'cancelled'
+require_relative 'semaphore'
 
 module Citri
   # An OpenAI-compatible Rack application for engines that include it. This
@@ -16,19 +17,18 @@ module Citri
   #                            bad request; returns an object with prompt_tokens
   #   complete(prepared, request, limit, timings) { |field, value| }
   #                            generate, yielding :content, :reasoning_content
-  #                            or :tool_calls; returns [finish_reason, cached_tokens]
-  #   prompt_cache             optionally, its PromptCache, for the slots
+  #                            or :tool_calls; returns the finish reason (first,
+  #                            if an array, as for citri 0.1)
+  #   parallel                 how many complete may run at a time, on threads of
+  #                            their own; the others wait (default 1)
+  #   prompt_cache             optionally, its PromptCache, for the slot actions
   #   close
   #
-  # Requests come on threads of their own. An engine whose concurrent? is true
-  # is ready for several complete at a time, for example by PromptCache#turn.
-  # For the others they run one at a time (deprecated: citri 1.0 will expect
-  # every engine to be ready). complete reports the prompt and each token
-  # through timings. Output buffers text for it.
+  # complete reports the prompt and each token through timings. Output buffers
+  # text for it.
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
-    SLOT = Mutex.new # deprecated, see above
     ROUTES = %w[/v1 /props /slots /health /tools].freeze
 
     # A completion request after the checks common to every engine. sampling
@@ -153,6 +153,8 @@ module Citri
       self
     end
 
+    def parallel = 1
+
     # The directory of saved sessions (--slot-save-path), or nil.
     attr_accessor :slot_save_path
 
@@ -204,18 +206,17 @@ module Citri
 
     private
 
-    def concurrent = respond_to?(:concurrent?) && concurrent?
-    def one_at_a_time(&run) = concurrent ? run.call : SLOT.synchronize(&run)
+    CREATE = Mutex.new
+    private_constant :CREATE
+    # The requests that run.
+    def running = @running || CREATE.synchronize { @running ||= Semaphore.new(parallel) }
 
-    # One for each request that can run at a time.
-    def slots
-      cache = prompt_cache if respond_to?(:prompt_cache)
-      places, busy = concurrent && cache.respond_to?(:places) ? [cache.places, cache.busy] : [1, SLOT.locked? ? 1 : 0]
-      Array.new(places) { |id| {id: id, is_processing: id < busy, n_ctx: context_size} }
-    end
+    # The one slot, for saving, whatever parallel is.
+    def slots = [{id: 0, is_processing: running.busy?, n_ctx: context_size}]
 
     # llama-server's slot actions: save writes the live session to a file of
     # the session directory, and restore makes a saved one the live session.
+    # Both wait until no request runs, so that the live one is complete.
     def slot_action(id, env, method)
       return openai_error(405, 'Use POST') unless method == 'POST'
       unless slot_save_path
@@ -231,8 +232,9 @@ module Citri
       return openai_error(400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
       path = File.join(slot_save_path, filename)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
-      act = -> { action == 'save' ? cache.save_session(path) : cache.restore_session(path) }
-      tokens, bytes = one_at_a_time { cache.respond_to?(:turn) ? cache.turn(&act) : act.call }
+      tokens, bytes = running.synchronize(running.places) do
+        action == 'save' ? cache.save_session(path) : cache.restore_session(path)
+      end
       ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
       result = if action == 'save'
                  {id_slot: 0, filename: filename, n_saved: tokens, n_written: bytes, timings: {save_ms: ms}}
@@ -313,12 +315,12 @@ module Citri
               observed.call(field, value)
             end
           end
-          reason, cached = one_at_a_time { complete(prepared, request, limit, timings, &emit) }
+          reason, = running.synchronize { complete(prepared, request, limit, timings, &emit) }
           stats = timings.to_h
           warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
-          usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
+          usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: stats[:cache_n]},
                    completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
           finish = reason
           [reason, usage, stats]

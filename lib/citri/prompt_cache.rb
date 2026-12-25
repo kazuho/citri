@@ -1,7 +1,7 @@
 require 'tmpdir'
 require_relative 'cancelled'
 require_relative 'session_file'
-require_relative 'turns'
+require_relative 'gpu_lock'
 
 module Citri
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -132,13 +132,14 @@ module Citri
   # The device's token history describes the K/V actually written there,
   # including any accepted draft tokens.
   #
-  # Requests may take turns (parallel). Each runs in turn { ... }, and calls
-  # pause where another one may go on: then its conversation is saved as a
-  # session that stays until the turn is back, and restored.
+  # generate may be called on several threads. One runs at a time, and the
+  # others wait, unless the engine calls yield_generation, as often as it
+  # likes, where another one may go on.
   #
   # An engine subclasses it. bind(sampling, prompt_tokens) builds the graphs
   # for a request and sets @target, and @drafter if there is one; it can
-  # call park and release_graph first. prefill_segment(ids, pos, stop,
+  # call park and release_graph first. It is called again when the request goes
+  # on after another one, and keeps @target then. prefill_segment(ids, pos, stop,
   # timings) prefills ids[pos...stop]; the prompt's last segment
   # ends at ids.size-1, and an engine may leave a drafter's features out of
   # the others, since only that segment's drafter state has to be current
@@ -174,19 +175,19 @@ module Citri
     # checkpoints: blocks by position, the last one at the end of tokens.
     # pieces: [from, to, block], from 0 to the end of tokens.
     # used: when the virtual clock says it was used. paused: whether a request
-    # that waits for its turn goes on from its end.
+    # that waits for the GPU goes on from its end.
     Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :paused)
     attr_reader :cached_tokens
 
     # sessions: has no effect (deprecated, as is @session_limit, which engines
     # for citri 0.1 pass to park).
-    def initialize(capacity, sessions: nil, ram_mib: 1024, storage: :ram, parallel: 1)
+    def initialize(capacity, sessions: nil, ram_mib: 1024, storage: :ram)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
       @budget = ram_mib*1024**2
       @blocks = Blocks.new(@file_backed)
       @session_limit = 0
-      @turns = Turns.new(parallel)
+      @gpu = GPULock.new
       @sessions = []
       @clock = @used = 0 # now, and when the live conversation came
       @checkpoints, @pieces = {}, []
@@ -194,20 +195,35 @@ module Citri
       @capacity = capacity
     end
 
-    # Runs the block when it is this request's turn. Everything that uses the
-    # device or the cache runs in it.
-    def turn(&) = @turns.run(&)
-
-    # The requests that can take turns, and how many do.
-    def places = @turns.places
-    def busy = @turns.busy
-
     # Writes the live session (its K/V, state and checkpoints) to path, for
     # restore_session, possibly in another process. Needs a fingerprint
     # from the engine: what the saved state depends on, such as the model
     # files and the options that change its layout. Returns the tokens and
     # bytes written.
-    def save_session(path)
+    def save_session(path) = @gpu.synchronize { write_session(path) }
+
+    # Makes the session saved at path the live one, parking the live
+    # session first as a switch between conversations does. Returns the
+    # tokens and bytes read.
+    def restore_session(path) = @gpu.synchronize { read_session(path) }
+
+    def close
+      release_graph
+      discard(@sessions.last) until @sessions.empty?
+      @blocks.close
+    end
+
+    # key: has no effect (deprecated): the cache goes by the prompt alone.
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+      @gpu.synchronize { generate_session(ids, limit, sampling, seed, reuse, timings, &emit) }
+    end
+
+    # The device state went while the request waited for the GPU.
+    class Lost < StandardError; end
+
+    private
+
+    def write_session(path)
       raise ArgumentError, 'this engine cannot save sessions' unless respond_to?(:fingerprint)
       join_pending_snapshot
       tokens = @target&.tokens
@@ -219,10 +235,7 @@ module Citri
       [tokens.size, bytes]
     end
 
-    # Makes the session saved at path the live one, parking the live
-    # session first as a switch between conversations does. Returns the
-    # tokens and bytes read.
-    def restore_session(path)
+    def read_session(path)
       raise ArgumentError, 'this engine cannot save sessions' unless respond_to?(:fingerprint)
       join_pending_snapshot
       raise ArgumentError, 'the engine has no device state yet' unless @target
@@ -251,20 +264,14 @@ module Citri
       end
     end
 
-    def close
-      release_graph
-      discard(@sessions.last) until @sessions.empty?
-      @blocks.close
-    end
-
-    # key: has no effect (deprecated): the cache goes by the prompt alone.
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate_session(ids, limit, sampling, seed, reuse, timings, &emit)
       # Restoring, parking and resuming reuse the state staging that a
       # deferred snapshot may still be reading.
       join_pending_snapshot
       sampling = prepare_sampling(sampling, ids)
-      bind(sampling,ids.size-1)
       boundary = ids.size - 1
+      @bound, @timings = [sampling, boundary], timings
+      bind(*@bound)
       position = select_session(ids,boundary,reuse)
       unless position == @target.position
         restore(position)
@@ -312,21 +319,22 @@ module Citri
       raise
     end
 
-    # The device state went while the request waited for its turn.
-    class Lost < StandardError; end
+    # What belongs to the request beside its conversation.
+    REQUEST_STATE = %i[@bound @timings @prompt_end @used @cached_tokens
+                       @checkpoint_boundary @checkpoint_start @checkpoint_plan @question_edge].freeze
 
-    private
-
-    # Lets another request go on if one waits and the slice is over: between
-    # prefill batches or decoding rounds, where the target's tokens are all
-    # that the conversation has on the device. Does nothing when the
-    # conversation cannot be saved within the budget.
-    def pause(timings = nil)
-      return unless @turns.due?
-      timings ? timings.excluded { pass_turn } : pass_turn
+    # For engines to call between prefill batches or decoding rounds, where the
+    # target's tokens and the states are all that the conversation has on the
+    # device: lets another request use the GPU if one waits and this one has had
+    # it for a slice, and returns when this one can go on. Meanwhile the
+    # conversation is a session, which stays. Without room for that in the
+    # budget, this one just goes on.
+    def yield_generation
+      return unless @gpu.due?
+      @timings ? @timings.excluded { switch_generation } : switch_generation
     end
 
-    def pass_turn
+    def switch_generation
       join_pending_snapshot
       size = @target.tokens.size
       extra = !@checkpoints.key?(size)
@@ -335,10 +343,11 @@ module Citri
       # Only the session needs the checkpoint here.
       @blocks.release(@checkpoints.delete(size)) if extra
       @saved = true
-      state, target = request_state, @target
+      state, target = REQUEST_STATE.map { |name| instance_variable_get(name) }, @target
       begin
-        @turns.pass
+        @gpu.hand_over
         raise Lost, 'the device state was lost' unless @target.equal?(target)
+        bind(*state.first)
         park(moving(session), [session.checkpoints[size]])
         resume(session,size)
       ensure
@@ -347,15 +356,8 @@ module Citri
       discard(session)
       @blocks.release(@checkpoints.delete(size)) if extra
       @saved = false
-      self.request_state = state
+      REQUEST_STATE.zip(state) { |name, value| instance_variable_set(name, value) }
       evict_for(0)
-    end
-
-    # What belongs to the request beside its conversation.
-    REQUEST_STATE = %i[@prompt_end @used @cached_tokens @checkpoint_boundary @checkpoint_start @checkpoint_plan @question_edge].freeze
-    def request_state = REQUEST_STATE.to_h { |name| [name, instance_variable_get(name)] }
-    def request_state=(state)
-      state.each { |name, value| instance_variable_set(name, value) }
     end
 
     def prepare_sampling(sampling, _ids) = sampling
