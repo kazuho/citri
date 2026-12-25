@@ -155,7 +155,8 @@ module Citri
   # stored_tokens = nil, from: 0), state_bytes, snapshot and rewind(position,
   # state). transfer_kv appends the K/V of positions from...n to the array kv
   # as strings, or with stored_tokens (n) writes such an array back; kv may
-  # also be a file, with from 0 (for a saved session).
+  # also be a file, with from 0 (for a saved session). Targets of engines for
+  # citri 0.1 have no from: (deprecated), which costs more copying.
   # A drafter provides state_bytes, snapshot and rewind(state). A snapshot
   # is [parts, meta]: byte strings the cache may store in a file, and
   # whatever the engine needs to restore them. A nil state resets.
@@ -177,11 +178,14 @@ module Citri
     Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :paused)
     attr_reader :cached_tokens
 
-    def initialize(capacity, ram_mib: 1024, storage: :ram, parallel: 1)
+    # sessions: has no effect (deprecated, as is @session_limit, which engines
+    # for citri 0.1 pass to park).
+    def initialize(capacity, sessions: nil, ram_mib: 1024, storage: :ram, parallel: 1)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
       @budget = ram_mib*1024**2
       @blocks = Blocks.new(@file_backed)
+      @session_limit = 0
       @turns = Turns.new(parallel)
       @sessions = []
       @clock = @used = 0 # now, and when the live conversation came
@@ -253,7 +257,8 @@ module Citri
       @blocks.close
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, timings: nil, &emit)
+    # key: has no effect (deprecated): the cache goes by the prompt alone.
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       # Restoring, parking and resuming reuse the state staging that a
       # deferred snapshot may still be reading.
       join_pending_snapshot
@@ -468,9 +473,7 @@ module Citri
       # What both conversations share is on the device already.
       same = pieces.zip(@pieces).take_while { |a,b| b && a.last.equal?(b.last) }.size
       @target.tokens.replace(session.tokens.first(position))
-      pieces.drop(same).each do |from,to,block|
-        @target.transfer_kv(to, @blocks.read(block).first.first, to, from: from)
-      end
+      load_kv(pieces,same)
       checkpoints = session.checkpoints.select { |n,_| n <= position }
       (pieces.map(&:last)+checkpoints.values).each { |block| @blocks.retain(block) }
       self.checkpoints = {}
@@ -480,6 +483,52 @@ module Citri
     ensure
       # A session that ids leave before its end stays.
       discard(session) if position == session.tokens.size && !session.paused
+    end
+
+    # Whether the target moves the K/V from any position on.
+    def ranges? = @target.method(:transfer_kv).parameters.include?([:key, :from])
+
+    # Yields the K/V between the cuts, the first of them after from.
+    def save_kv(from, cuts)
+      if !ranges? && !cuts.empty?
+        whole = []
+        @target.transfer_kv(cuts.last, whole)
+        start = kv_sizes(from)
+      end
+      cuts.each do |to|
+        if whole
+          stop = to == cuts.last ? whole.map(&:bytesize) : kv_sizes(to)
+          kv = whole.each_with_index.map { |data,i| data.byteslice(start[i], stop[i]-start[i]) }
+          start = stop
+        else
+          @target.transfer_kv(to, kv = [], from: from)
+        end
+        yield from, to, kv
+        from = to
+      end
+    end
+
+    # Loads the pieces after the first `same`, which the device has.
+    def load_kv(pieces, same)
+      read = ->(block) { @blocks.read(block).first.first }
+      if ranges?
+        pieces.drop(same).each { |from,to,block| @target.transfer_kv(to, read.(block), to, from: from) }
+      elsif same < pieces.size
+        to = pieces.last[1]
+        @target.transfer_kv(to, pieces.map { |_,_,block| read.(block) }.transpose.map(&:join), to)
+      end
+    end
+
+    # Without from:, the bytes of each string that transfer_kv(n) gives. Those
+    # of 1024 positions repeat, unless kv_bytes disagrees.
+    def kv_sizes(n)
+      sizes = ->(count) { [].tap { |kv| @target.transfer_kv(count, kv) }.map(&:bytesize) }
+      unit = @kv_unit ||= sizes.(1024)
+      return unit.map { 0 } if n.zero?
+      rest = n % 1024
+      guess = unit.map { |bytes| n/1024*bytes }
+      guess = guess.zip(sizes.(rest)).map(&:sum) if rest.positive?
+      guess.sum == @target.kv_bytes(n) ? guess : sizes.(n)
     end
 
     def state_bytes = states.sum(&:state_bytes)
@@ -556,11 +605,8 @@ module Citri
       # Also cut at multiples of SPACING, so that a piece on its way to a file
       # takes little memory.
       cuts = @checkpoints.keys + (saved/SPACING+1..tokens.size/SPACING).map { |i| i*SPACING } + [tokens.size]
-      cuts.select { |n| n > saved }.uniq.sort.each do |to|
-        kv = []
-        @target.transfer_kv(to, kv, from: saved)
-        @pieces << [saved, to, @blocks.add(kv.sum(&:bytesize), [[kv, nil]])]
-        saved = to
+      save_kv(saved, cuts.select { |n| n > saved }.uniq.sort) do |from,to,kv|
+        @pieces << [from, to, @blocks.add(kv.sum(&:bytesize), [[kv, nil]])]
       end
       @checkpoints[tokens.size] ||= snapshot
       # A session that this one continues has nothing more to offer.

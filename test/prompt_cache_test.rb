@@ -280,6 +280,45 @@ class PromptCacheTest < Minitest::Test
     c&.close
   end
 
+  # As in engines for citri 0.1: K/V from position 0 only, as one string for
+  # each range, of which one has a row for every `ratio` positions.
+  class OldTarget < Target
+    attr_accessor :ratio
+    def kv_bytes(n) = n*8 + n/(ratio||4)*8
+    def transfer_kv(n, kv, stored_tokens=nil)
+      groups = n/(ratio||4)
+      if stored_tokens
+        @rows = kv[0].byteslice(0, 8*n).unpack('Q*')
+        raise 'wrong groups' unless kv[1].byteslice(0, 8*groups) == sums(groups)
+      else
+        kv << @rows.first(n).pack('Q*') << sums(groups)
+      end
+    end
+    def sums(count) = @rows.each_slice(ratio||4).first(count).map(&:sum).pack('Q*')
+  end
+
+  def test_targets_without_ranges
+    each_storage do |storage|
+      [4, 3].each do |ratio|
+        rng = Random.new(3)
+        target = OldTarget.new.tap { |t| t.ratio = ratio }
+        c = cache(target, storage: storage, sessions: 4)
+        chats = [Array.new(20_000) { rng.rand(1000) }]
+        40.times do
+          ids = chats.sample(random: rng)
+          ids = ids.first(1+rng.rand(ids.size)) + Array.new(1+rng.rand(3000)) { rng.rand(1000) }
+          warm(c, ids)
+          assert_equal ids[0...-1], target.instance_variable_get(:@rows).first(target.position)
+          chats << ids
+        end
+        c.generate(chats.last, 0, sampling: nil, seed: 1, reuse: true, key: 'ignored')
+        assert_operator c.cached_tokens, :>, 0
+        c.close
+      end
+      nil
+    end
+  end
+
   def test_checkpoints_by_importance
     order = Citri::PromptCache.by_importance([8192, 24_576, 40_960, 49_152, 58_880, 59_999])
     assert_equal [59_999, 58_880, 49_152, 40_960, 24_576, 8192], order

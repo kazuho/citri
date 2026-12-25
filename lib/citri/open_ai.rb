@@ -20,17 +20,21 @@ module Citri
   #   prompt_cache             optionally, its PromptCache, for the slots
   #   close
   #
-  # Requests come on threads of their own, so complete must be ready for several
-  # at a time, for example by PromptCache#turn. It reports the prompt and each
-  # token through timings. Output buffers text for it.
+  # Requests come on threads of their own. An engine whose concurrent? is true
+  # is ready for several complete at a time, for example by PromptCache#turn.
+  # For the others they run one at a time (deprecated: citri 1.0 will expect
+  # every engine to be ready). complete reports the prompt and each token
+  # through timings. Output buffers text for it.
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    SLOT = Mutex.new # deprecated, see above
     ROUTES = %w[/v1 /props /slots /health /tools].freeze
 
     # A completion request after the checks common to every engine. sampling
-    # holds the request's sampling fields as symbols.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, keyword_init: true)
+    # holds the request's sampling fields as symbols. cache_key is deprecated:
+    # the prompt cache goes by the prompt alone.
+    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n
@@ -200,10 +204,13 @@ module Citri
 
     private
 
+    def concurrent = respond_to?(:concurrent?) && concurrent?
+    def one_at_a_time(&run) = concurrent ? run.call : SLOT.synchronize(&run)
+
     # One for each request that can run at a time.
     def slots
       cache = prompt_cache if respond_to?(:prompt_cache)
-      places, busy = cache.respond_to?(:places) ? [cache.places, cache.busy] : [1, 0]
+      places, busy = concurrent && cache.respond_to?(:places) ? [cache.places, cache.busy] : [1, SLOT.locked? ? 1 : 0]
       Array.new(places) { |id| {id: id, is_processing: id < busy, n_ctx: context_size} }
     end
 
@@ -224,7 +231,8 @@ module Citri
       return openai_error(400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
       path = File.join(slot_save_path, filename)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
-      tokens, bytes = cache.turn { action == 'save' ? cache.save_session(path) : cache.restore_session(path) }
+      act = -> { action == 'save' ? cache.save_session(path) : cache.restore_session(path) }
+      tokens, bytes = one_at_a_time { cache.respond_to?(:turn) ? cache.turn(&act) : act.call }
       ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
       result = if action == 'save'
                  {id_slot: 0, filename: filename, n_saved: tokens, n_written: bytes, timings: {save_ms: ms}}
@@ -269,11 +277,11 @@ module Citri
       raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
-      # The prompt cache goes by the prompt alone, so prompt_cache_key has no effect.
-      raise ArgumentError, 'prompt_cache_key must be a string' unless [NilClass, String].include?(data['prompt_cache_key'].class)
+      cache_key = data['prompt_cache_key']
+      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse)
+      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key)
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
@@ -305,7 +313,7 @@ module Citri
               observed.call(field, value)
             end
           end
-          reason, cached = complete(prepared, request, limit, timings, &emit)
+          reason, cached = one_at_a_time { complete(prepared, request, limit, timings, &emit) }
           stats = timings.to_h
           warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],

@@ -167,6 +167,24 @@ class OpenAITest < Minitest::Test
     assert_match(/data: \[DONE\]\n\n\z/, body)
   end
 
+  # Only an engine that says it is ready gets several requests at a time.
+  def test_requests_run_one_at_a_time_unless_the_engine_is_concurrent
+    [false, true].each do |concurrent|
+      engine = Engine.new(pieces: %w[a])
+      engine.define_singleton_method(:concurrent?) { true } if concurrent
+      running, most, lock = 0, 0, Mutex.new
+      engine.define_singleton_method(:complete) do |*args, &emit|
+        lock.synchronize { most = [most, running += 1].max }
+        sleep 0.05
+        super(*args, &emit)
+      ensure
+        lock.synchronize { running -= 1 }
+      end
+      quiet { Array.new(3) { Thread.new { post(engine, '/v1/completions', prompt: 'x') } }.each(&:join) }
+      assert_equal concurrent ? 3 : 1, most
+    end
+  end
+
   def test_disconnect_raises_cancelled_inside_the_engine
     engine = Engine.new(pieces: %w[a b c d])
     env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
