@@ -1,3 +1,4 @@
+require 'digest'
 require 'tmpdir'
 require_relative 'cancelled'
 require_relative 'session_file'
@@ -78,7 +79,18 @@ module Citri
 
     def initialize(file_backed)
       @file_backed, @bytes = file_backed, 0
+      @texts, @lock = {}, Mutex.new
     end
+
+    # The beginning of a prompt that a checkpoint is from: its size in bytes
+    # and digest, and its tokens.
+    Text = Struct.new(:size, :digest, :tokens)
+
+    # Has texts give the text as long as the block is there.
+    def describe(block, text) = @lock.synchronize { @texts[block] = text }
+
+    # The texts, the shortest first. For any thread.
+    def texts = @lock.synchronize { @texts.values }.sort_by(&:size)
 
     # A block with one reference, the caller's. bytes: the size of the parts;
     # snapshots may respond to value instead, which returns them (in RAM).
@@ -109,6 +121,7 @@ module Citri
     def release(block)
       block.refs -= 1
       return unless block.refs.zero?
+      @lock.synchronize { @texts.delete(block) }
       @bytes -= block.bytes
       @spill.release(block.at, block.bytes) if block.at
       block.snapshots = nil
@@ -194,8 +207,8 @@ module Citri
     # session as it is. turn: that of the request that it belongs to.
     Resident = Struct.new(:checkpoints, :pieces, :used, :saved, :prompt_end, :turn)
     # A request, which waits for the GPU between its turns, its conversation in
-    # a slot or a session.
-    Turn = Struct.new(:waiting, :slot, :session)
+    # a slot or a session. ids, text and offset: as generate gets them.
+    Turn = Struct.new(:waiting, :slot, :session, :ids, :text, :offset)
     attr_reader :cached_tokens
 
     # sessions: has no effect (deprecated, as is @session_limit, which engines
@@ -236,11 +249,28 @@ module Citri
       @blocks.close
     end
 
+    # The tokens that text, a prompt, is known to begin with, from the
+    # checkpoints of earlier ones, and the bytes of it that they are. The rest
+    # can be tokenized on its own. For any thread, before generate.
+    def known_tokens(text)
+      digest, position, known = Digest::SHA256.new, 0, nil
+      @blocks.texts.each do |candidate|
+        break if candidate.size > text.bytesize
+        digest << text.byteslice(position, candidate.size-position)
+        position = candidate.size
+        known = candidate if digest.digest == candidate.digest
+      end
+      known ? [known.tokens, known.size] : [[], 0]
+    end
+
+    # text: the prompt that ids are the tokens of, for known_tokens. offset:
+    # gives the byte of it where the n-th token starts, the first being the
+    # 0th, or nil where the text cannot be cut.
     # system_end: the tokens up to the end of the system message, if there is
     # one, for a checkpoint that other conversations with it can go on from.
     # key: has no effect (deprecated): the cache goes by the prompt alone.
-    def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, key: nil, timings: nil, &emit)
-      turn = Turn.new(false)
+    def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, text: nil, offset: nil, key: nil, timings: nil, &emit)
+      turn = Turn.new(false, nil, nil, ids, text, offset)
       @gpu.synchronize(turn) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
     end
 
@@ -865,6 +895,21 @@ module Citri
       return unless evict_for(bytes, head: position)
       @checkpoints[position] = snapshot(defer: true)
       @checkpoints[position].system = true if position == @system_end
+      describe(@checkpoints[position], position)
+    end
+
+    # The last tokens before a checkpoint can be others when the text goes on in
+    # another way, those of its last word that is. So the text that it is known
+    # by ends this many tokens before it, or up to twice as many where the text
+    # cannot be cut there.
+    BACK = 16
+
+    def describe(block, position)
+      return unless @request.text && position > BACK
+      size = nil
+      n = (position-BACK).downto([position-2*BACK, 1].max).find { |i| size = @request.offset.(i) } or return
+      digest = Digest::SHA256.digest(@request.text.byteslice(0, size))
+      @blocks.describe(block, Blocks::Text.new(size, digest, @request.ids.first(n).freeze))
     end
   end
 end

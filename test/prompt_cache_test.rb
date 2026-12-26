@@ -838,6 +838,89 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # A tokenizer of words, whose tokens are their digests, and each number's
+  # digits in groups of three: what follows can change the last tokens.
+  def words(text) = text.scan(/\d{1,3}|[a-z]+| |[^\da-z ]/)
+  def token(word) = word.sum + word.bytesize*1000
+  def ask_text(c, text, system_end: nil, cut: ->(_) { true })
+    known, size = c.known_tokens(text)
+    ids = known + words(text.byteslice(size..)).map { |w| token(w) }
+    pieces = words(text)
+    assert_equal pieces.map { |w| token(w) }, ids
+    offset = ->(n) { pieces.first(n).sum(&:bytesize) if cut.(n) }
+    c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: system_end, text: text, offset: offset)
+    verify(c)
+    held = [c.instance_variable_get(:@checkpoints), *c.instance_variable_get(:@sessions).map(&:checkpoints)].flat_map(&:values)
+    assert_empty c.instance_variable_get(:@blocks).instance_variable_get(:@texts).keys - held
+    known.size
+  end
+
+  def test_known_tokens
+    each_storage do |storage|
+      c = cache(storage: storage)
+      assert_equal [[], 0], c.known_tokens('anything')
+      system = 'be brief ' * 500 # 2,000 tokens
+      first = system + 'what is this ' * 10 + '1234567 plus 2'
+      assert_equal 0, ask_text(c, first, system_end: 2000)
+      # The same prompt, one that goes on, another question, and another system message.
+      n = words(first).size
+      assert_equal n-1-16, ask_text(c, first, system_end: 2000)
+      assert_equal n-1-16, ask_text(c, first + '34 is it right', system_end: 2000)
+      assert_equal 2000-16, ask_text(c, system + 'who are you and what is 12', system_end: 2000)
+      assert_equal 0, ask_text(c, 'be ' + first)
+      # In the middle of a long text, from its checkpoints.
+      long = system + 'a b ' * 12_000
+      ask_text(c, long, system_end: 2000)
+      assert_equal 40_960-16, ask_text(c, long.byteslice(0, system.bytesize + 40_000) + 'something else', system_end: 2000)
+      c
+    end
+  end
+
+  def test_known_tokens_where_the_text_cannot_be_cut
+    text = 'a b ' * 300
+    # Not at some, not after some, and nowhere.
+    [[->(n) { n % 10 == 4 }, 1174], [->(n) { n <= 1180 }, 1180], [->(n) { n <= 1000 }, 0], [->(_) {}, 0]].each do |cut, expected|
+      c = cache
+      ask_text(c, text, cut: cut)
+      assert_equal expected, c.known_tokens(text).first.size
+    ensure
+      c&.close
+    end
+  end
+
+  def test_known_tokens_go_with_their_checkpoints
+    c = cache(storage: :ram)
+    text = 'a b ' * 300
+    ask_text(c, text)
+    assert_equal 1183, c.known_tokens(text).first.size
+    c.send(:evict_for, c.instance_variable_get(:@budget), own: true)
+    assert_equal [[], 0], c.known_tokens(text)
+  ensure
+    c&.close
+  end
+
+  # While other threads generate.
+  def test_known_tokens_from_any_thread
+    c = TurnCache.new(Target.new, storage: :ram)
+    c.instance_variable_set(:@budget, 60_000)
+    slice(c, 0)
+    8.times.map do |i|
+      Thread.new do
+        12.times do |j|
+          text = 'be brief ' * 200 + "#{i%3} " + 'x y ' * (100*j+i)
+          known, size = c.known_tokens(text)
+          ids = known + words(text.byteslice(size..)).map { |w| token(w) }
+          assert_equal words(text).map { |w| token(w) }, ids
+          sizes = words(text).map(&:bytesize)
+          c.generate(ids, 3, sampling: nil, seed: 1, reuse: true, system_end: 800, text: text, offset: ->(n) { sizes.first(n).sum }) {}
+        end
+      end
+    end.each(&:join)
+    verify(c)
+  ensure
+    c&.close
+  end
+
   def test_when_there_is_no_checkpoint_of_the_system_message
     [[nil, {}], [0, {}], [899, {}], [900, {}], [5000, {}], [300, {reuse: false}], [300, {ram_mib: 0}]].each do |system_end, options|
       c = cache(ram_mib: options.fetch(:ram_mib, 1))
