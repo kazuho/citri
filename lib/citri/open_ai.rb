@@ -2,6 +2,7 @@ require 'json'
 require 'uri'
 require 'securerandom'
 require_relative 'cancelled'
+require_relative 'semaphore'
 
 module Citri
   # An OpenAI-compatible Rack application for engines that include it. This
@@ -16,20 +17,24 @@ module Citri
   #                            bad request; returns an object with prompt_tokens
   #   complete(prepared, request, limit, timings) { |field, value| }
   #                            generate, yielding :content, :reasoning_content
-  #                            or :tool_calls; returns [finish_reason, cached_tokens]
+  #                            or :tool_calls; returns the finish reason (first,
+  #                            if an array, as for citri 0.1)
+  #   parallel                 how many complete may run at a time, on threads of
+  #                            their own; the others wait (default 1)
+  #   prompt_cache             optionally, its PromptCache, for the slot actions
   #   close
   #
-  # complete runs with the slot held, one request at a time, and reports the
-  # prompt and each token through timings. Output buffers text for it.
+  # complete reports the prompt and each token through timings. Output buffers
+  # text for it.
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     ROUTES = %w[/v1 /props /slots /health /tools].freeze
-    SLOT = Mutex.new
 
     # A completion request after the checks common to every engine. sampling
-    # holds the request's sampling fields as symbols.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :cache_key, :reuse, keyword_init: true)
+    # holds the request's sampling fields as symbols. cache_key is deprecated:
+    # the prompt cache goes by the prompt alone.
+    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n
@@ -134,7 +139,7 @@ module Citri
     end
 
     # Calls observer.call(event, fields) for each completion, on the request's
-    # thread while it holds SLOT, so observers must be quick. They only
+    # thread, perhaps during its turn, so observers must be quick. They only
     # observe: the return value is ignored, and an observer that raises is
     # logged and skipped. Events, with the request's id in fields:
     #   :start    prompt_tokens:, limit:
@@ -147,6 +152,8 @@ module Citri
       (@observers ||= []) << observer
       self
     end
+
+    def parallel = 1
 
     # The directory of saved sessions (--slot-save-path), or nil.
     attr_accessor :slot_save_path
@@ -170,9 +177,9 @@ module Citri
       model = {id: model_id, object: 'model', created: @openai_created, owned_by: 'citri'}
       result = case route
                when '/health' then {status: 'ok'}
-               when '/props' then {role: 'model', model_alias: model_id, total_slots: 1}.merge(properties)
+               when '/props' then {role: 'model', model_alias: model_id, total_slots: slots.size}.merge(properties)
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: SLOT.locked?, n_ctx: context_size}]
+               when '/slots' then slots
                when %r{\A/slots/([^/]+)\z} then return slot_action($1, env, method)
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{model_id}" then model
@@ -183,7 +190,7 @@ module Citri
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  # The server has one model, so any model name selects it, as in
                  # llama-server; many clients send a fixed name.
-                 return completion(data, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'])
+                 return completion(data, route == '/v1/chat/completions')
                else return openai_error(404, 'Unknown endpoint')
                end
       return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -199,8 +206,17 @@ module Citri
 
     private
 
+    CREATE = Mutex.new
+    private_constant :CREATE
+    # The requests that run.
+    def running = @running || CREATE.synchronize { @running ||= Semaphore.new(parallel) }
+
+    # The one slot, for saving, whatever parallel is.
+    def slots = [{id: 0, is_processing: running.busy?, n_ctx: context_size}]
+
     # llama-server's slot actions: save writes the live session to a file of
     # the session directory, and restore makes a saved one the live session.
+    # Both wait until no request runs, so that the live one is complete.
     def slot_action(id, env, method)
       return openai_error(405, 'Use POST') unless method == 'POST'
       unless slot_save_path
@@ -216,7 +232,9 @@ module Citri
       return openai_error(400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
       path = File.join(slot_save_path, filename)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
-      tokens, bytes = SLOT.synchronize { action == 'save' ? cache.save_session(path) : cache.restore_session(path) }
+      tokens, bytes = running.synchronize(running.places) do
+        action == 'save' ? cache.save_session(path) : cache.restore_session(path)
+      end
       ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
       result = if action == 'save'
                  {id_slot: 0, filename: filename, n_saved: tokens, n_written: bytes, timings: {save_ms: ms}}
@@ -233,7 +251,7 @@ module Citri
        [JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})]]
     end
 
-    def completion(data, chat, conversation_id)
+    def completion(data, chat)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -261,11 +279,11 @@ module Citri
       raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
-      cache_key = data.fetch('prompt_cache_key',conversation_id)
+      cache_key = data['prompt_cache_key']
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, cache_key: cache_key, reuse: reuse)
+      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key)
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
@@ -282,44 +300,42 @@ module Citri
       timings = Timings.new
       id = base[:id]
       generate = proc do |&emit|
-        SLOT.synchronize do
-          finish, usage, error = 'error', nil, nil
-          begin
-            notify(:start, id: id, prompt_tokens: prompt_tokens, limit: limit)
-            if @observers
-              progress_report = timings.on_progress
-              timings.on_progress = lambda do |fields|
-                progress_report&.call(fields)
-                notify(:progress, id: id, processed: fields[:processed], total: fields[:total])
-              end
-              observed = emit
-              emit = lambda do |field, value|
-                notify(:progress, id: id, field: field)
-                observed.call(field, value)
-              end
+        finish, usage, error = 'error', nil, nil
+        begin
+          notify(:start, id: id, prompt_tokens: prompt_tokens, limit: limit)
+          if @observers
+            progress_report = timings.on_progress
+            timings.on_progress = lambda do |fields|
+              progress_report&.call(fields)
+              notify(:progress, id: id, processed: fields[:processed], total: fields[:total])
             end
-            reason, cached = complete(prepared, request, limit, timings, &emit)
-            stats = timings.to_h
-            warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                        id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                        stats[:predicted_n], stats[:predicted_per_second])
-            usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
-                     completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
-            finish = reason
-            [reason, usage, stats]
-          rescue Cancelled
-            finish = 'disconnect'
-            raise
-          rescue StandardError => e
-            error = e.class.name
-            raise
-          ensure
-            notify(:finish, id: id, finish: finish, usage: usage, timings: (timings.to_h rescue nil), error: error) if @observers
+            observed = emit
+            emit = lambda do |field, value|
+              notify(:progress, id: id, field: field)
+              observed.call(field, value)
+            end
           end
+          reason, = running.synchronize { complete(prepared, request, limit, timings, &emit) }
+          stats = timings.to_h
+          warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                      id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+                      stats[:predicted_n], stats[:predicted_per_second])
+          usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: stats[:cache_n]},
+                   completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
+          finish = reason
+          [reason, usage, stats]
+        rescue Cancelled
+          finish = 'disconnect'
+          raise
+        rescue StandardError => e
+          error = e.class.name
+          raise
+        ensure
+          notify(:finish, id: id, finish: finish, usage: usage, timings: (timings.to_h rescue nil), error: error) if @observers
         end
       end
       if stream
-        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, progress && timings)
+        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, timings, progress)
       else
         complete_response(base, chat, generate)
       end
@@ -334,20 +350,23 @@ module Citri
     end
 
     # A callable body: the server passes it the connection once the headers are sent.
-    def stream_response(base, chat, include_usage, live_timings, generate, progress)
+    def stream_response(base, chat, include_usage, live_timings, generate, progress, report)
       body = proc do |stream|
-        lock = Mutex.new
-        write = lambda do |data|
-          lock.synchronize { stream.write(data) }
-        rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-          raise Cancelled
-        end
+        # A thread writes, so that a slow client does not hold up the engine.
         # The chat UI abandons a stream that sends nothing for a few seconds, as
         # while the model loads or a long prompt fills; SSE comments keep it alive.
-        stop = Queue.new
-        keepalive = Thread.new do
-          write.call(": keepalive\n\n") while stop.pop(timeout: KEEPALIVE_SECONDS).nil?
-        rescue Cancelled
+        queue = Queue.new
+        gone = false
+        writer = Thread.new do
+          while (data = queue.pop(timeout: KEEPALIVE_SECONDS) || ": keepalive\n\n") != :end
+            stream.write(data)
+          end
+        rescue SystemCallError, IOError
+          gone = true
+        end
+        write = lambda do |data|
+          raise Cancelled if gone
+          queue << data
         end
         send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
@@ -358,8 +377,9 @@ module Citri
         end
         chunk.call(:role, 'assistant', nil) if chat
         # With return_progress, report prefill progress as llama-server does.
-        if progress
-          progress.on_progress = lambda do |fields|
+        progress.on_progress = lambda do |fields|
+          raise Cancelled if gone
+          if report
             choice = chat ? {delta: {}} : {text: ''}
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
@@ -380,8 +400,8 @@ module Citri
       rescue Cancelled
         # The client closed the stream.
       ensure
-        stop&.push(true)
-        keepalive&.join
+        queue&.push(:end)
+        writer&.join
         stream.close rescue nil
       end
       [200, {'content-type' => 'text/event-stream', 'cache-control' => 'no-cache'}, body]

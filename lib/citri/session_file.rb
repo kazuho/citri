@@ -6,7 +6,7 @@ module Citri
   # target's transfer_kv writes a file, then each snapshot part of the live
   # state and of every checkpoint, then a JSON manifest, then FOOTER bytes
   # (MAGIC, the version, and the manifest's offset and length). The manifest
-  # holds the engine's fingerprint, the cache key, the tokens, and each
+  # holds the engine's fingerprint, the tokens, and each
   # snapshot's part sizes and metadata. Metadata is the engines' own small
   # values, kept in tagged JSON so that reading a file runs no code.
   module SessionFile
@@ -16,7 +16,7 @@ module Citri
 
     module_function
 
-    def write(path, fingerprint:, key:, tokens:, kv:, live:, checkpoints:)
+    def write(path, fingerprint:, tokens:, kv:, live:, checkpoints:)
       temporary = "#{path}.#{Random.rand(1 << 64).to_s(16)}.tmp"
       File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |io|
         kv.call(io)
@@ -30,7 +30,7 @@ module Citri
             {'sizes' => parts.map(&:bytesize), 'meta' => encode(meta)}
           end
         end
-        manifest = {'version' => VERSION, 'fingerprint' => fingerprint, 'key' => key, 'tokens' => tokens,
+        manifest = {'version' => VERSION, 'fingerprint' => fingerprint, 'tokens' => tokens,
                     'kv_bytes' => at, 'live' => save.call(live),
                     'checkpoints' => checkpoints.map { |position, snapshots| [position, save.call(snapshots)] }}
         json = JSON.generate(manifest)
