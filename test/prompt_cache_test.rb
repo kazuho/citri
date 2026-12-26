@@ -71,6 +71,7 @@ class PromptCacheTest < Minitest::Test
   def verify(c)
     get = ->(name) { c.instance_variable_get(name) }
     held = get[:@checkpoints].values + get[:@pieces].map(&:last)
+    get[:@residents].each_value { |r| held.concat(r.checkpoints.values, r.pieces.map(&:last)) }
     get[:@sessions].each { |s| held.concat(s.checkpoints.values, s.pieces.map(&:last)) }
     counts = held.group_by(&:object_id).transform_values(&:size)
     unique = held.uniq(&:object_id)
@@ -290,6 +291,186 @@ class PromptCacheTest < Minitest::Test
     verify(c)
   ensure
     c&.close
+  end
+
+  # A device with several slots, each a Target of its own. All calls about a
+  # conversation have to say which.
+  class Slots
+    attr_reader :all
+    def initialize(count) = @all = Array.new(count) { Target.new }
+    def state_bytes = 16
+    def kv_bytes(n) = n*8
+    %i[tokens position snapshot rewind prefill].each do |name|
+      define_method(name) { |*args, slot:, **options, &block| @all.fetch(slot).public_send(name, *args, **options, &block) }
+    end
+    def transfer_kv(*args, slot:, from: 0) = @all.fetch(slot).transfer_kv(*args, from: from)
+    def moved = @all.sum { |target| target.moved.to_i }
+  end
+
+  # TurnCache for them.
+  class SlotCache < Citri::PromptCache
+    attr_reader :resident_sessions, :switches
+    def initialize(count, **options)
+      super(1 << 20, **options)
+      @resident_sessions = count
+    end
+    def slots = @target
+
+    private
+
+    def bind(sampling, _, slot:)
+      @target ||= Slots.new(@resident_sessions)
+      (@settings ||= {})[slot] = sampling
+    end
+
+    def prefill_segment(ids, pos, stop, timings, slot:)
+      (pos...stop).step(512) do |at|
+        @target.prefill(ids[at...[at+512, stop].min], slot: slot) { |_, n| timings&.advance_prompt(n) }
+        slot = yield_generation
+      end
+    end
+
+    def decode(ids, _boundary, limit, sampling, *, slot:)
+      token = ids.last
+      limit.times do
+        raise 'bound to another request' unless @settings[slot] == sampling
+        @target.prefill([token], slot: slot) {}
+        rows = @target.all[slot].instance_variable_get(:@rows).first(@target.position(slot: slot))
+        yield token = (rows.sum*31 + rows.last*7 + rows.size) % 1009
+        slot = yield_generation
+      end
+    end
+
+    def switch_generation
+      @switches = @switches.to_i+1
+      super
+    end
+  end
+
+  def ask(c, ids, limit = 30, sampling: nil) = [].tap { |out| c.generate(ids, limit, sampling: sampling, seed: 1, reuse: true) { |t| out << t } }
+  def alone(ids, limit = 30) = ask(TurnCache.new(Target.new, storage: :ram, ram_mib: 0), ids, limit)
+
+  def test_conversations_in_slots_do_not_move
+    each_storage do |storage|
+      c = SlotCache.new(3, storage: storage)
+      slice(c, 0)
+      prompts = Array.new(3) { |i| Array.new(3000, i+1) }
+      assert_equal prompts.map { |ids| alone(ids, 40) }, together(c, 3) { |i| ask(c, prompts[i], 40, sampling: i) }
+      assert_operator c.switches, :>, 100
+      assert_equal 0, c.slots.moved
+      # Neither do they later, one after another.
+      prompts.each do |ids|
+        ask(c, ids + alone(ids, 40).first(39) + [5])
+        assert_equal 3039, c.cached_tokens
+      end
+      assert_equal 0, c.slots.moved
+      # A fourth one takes the slot used least recently.
+      ask(c, [9]*100)
+      assert_equal [[2], [3], [9]], c.slots.all.map { |t| t.tokens.first(1) }.sort
+      assert_equal 1, c.instance_variable_get(:@sessions).size
+      verify(c)
+      c
+    end
+  end
+
+  # The beginning of a conversation is copied to another slot, also while its
+  # request waits, and the conversation stays.
+  def test_a_branch_gets_a_slot_of_its_own
+    each_storage do |storage|
+      c = SlotCache.new(2, storage: storage)
+      shared = Array.new(20_000) { |i| i%997 }
+      ask(c, shared + [1]*3000)
+      ask(c, shared + [2]*3000)
+      assert_equal 16_384, c.cached_tokens
+      assert_equal [1, 2], c.slots.all.map { |t| t.tokens[20_000] }
+      # Out of the first one, and into the second.
+      assert_equal 2*16_384, c.slots.moved
+      verify(c)
+      c
+    end
+    c = SlotCache.new(2, storage: :ram)
+    slice(c, 0)
+    ids = Array.new(20_000) { |i| i%997 }
+    second = nil
+    first = Thread.new do
+      out = []
+      c.generate(ids, 300, sampling: 1, seed: 1, reuse: true) { |t| out << t; second ||= Thread.new { ask(c, ids + [4], 20, sampling: 2) }; sleep 0.0005 }
+      out
+    end
+    assert_equal alone(ids, 300), first.value
+    assert_equal alone(ids + [4], 20), second.value
+    assert_operator c.slots.moved, :>, 0
+    verify(c)
+  ensure
+    c&.close
+  end
+
+  def test_requests_in_slots_reply_as_alone
+    [2, 3, 5].product([40_000_000, 700_000, 150_000, 0]).each_with_index do |(count, budget), n|
+      rng = Random.new(Integer(ENV.fetch('SEED', 1))*100+n)
+      shared = Array.new(9000) { rng.rand(1000) }
+      prompts = Array.new(9) { |i| shared.first([9000, 8500, 300][i%3]) + Array.new(1+rng.rand(9000)) { rng.rand(1000) } }
+      prompts << prompts.first << prompts.first
+      c = SlotCache.new(count, storage: n.even? ? :ram : :file)
+      c.instance_variable_set(:@budget, budget)
+      slice(c, 0)
+      2.times do
+        assert_equal prompts.map { |ids| alone(ids) }, together(c, prompts.size) { |i| ask(c, prompts[i], sampling: i) }
+        assert_operator c.instance_variable_get(:@blocks).bytes, :<=, budget
+        assert c.instance_variable_get(:@sessions).none?(&:paused)
+        verify(c)
+        prompts = prompts.map { |ids| ids.first(1+rng.rand(ids.size)) + Array.new(1+rng.rand(900)) { rng.rand(1000) } }
+      end
+      c.close
+      assert_equal 0, c.instance_variable_get(:@blocks).bytes
+    end
+  end
+
+  def test_requests_in_slots_that_end_early
+    c = SlotCache.new(2, storage: :ram)
+    slice(c, 0)
+    prompts = Array.new(5) { |i| Array.new(3000, i+1) }
+    replies = together(c, 5) do |i|
+      out = []
+      c.generate(prompts[i], 40, sampling: i, seed: 1, reuse: true) { |t| i.odd? && out.size == 9 ? raise(Citri::Cancelled) : out << t }
+      out
+    rescue Citri::Cancelled
+      :cancelled
+    end
+    assert_equal prompts.each_with_index.map { |ids, i| i.odd? ? :cancelled : alone(ids, 40) }, replies
+    verify(c)
+    # A failure ends all of them, and the next ones start anew.
+    replies = together(c, 4) do |i|
+      out = []
+      c.generate(prompts[i], 40, sampling: i, seed: 1, reuse: true) { |t| i == 1 && out.size == 9 ? raise('failed') : out << t }
+      out
+    rescue Citri::PromptCache::Lost, RuntimeError => e
+      e.class
+    end
+    assert_includes replies, RuntimeError
+    assert_operator replies.count(Citri::PromptCache::Lost), :>, 0
+    verify(c)
+    assert_equal alone(prompts[0]), ask(c, prompts[0])
+  ensure
+    c&.close
+  end
+
+  def test_sessions_are_saved_from_and_restored_to_slots
+    Dir.mktmpdir do |dir|
+      a, b = Array.new(2) { SlotCache.new(2, storage: :ram).tap { |c| def c.fingerprint = 'slots' } }
+      ask(a, [1]*9000)
+      ask(a, [2]*9000)
+      a.save_session("#{dir}/s")
+      ask(b, [3]*50)
+      ask(b, [4]*50)
+      b.restore_session("#{dir}/s")
+      # In the place of the one used least recently.
+      assert_equal [[2], [4]], b.slots.all.map { |t| t.tokens.first(1) }
+      verify(b)
+      ask(b, b.slots.all.first.tokens + [7])
+      assert_equal 9029, b.cached_tokens
+      [a, b].each(&:close)
+    end
   end
 
   # As in engines for citri 0.1: K/V from position 0 only, as one string for
