@@ -67,7 +67,8 @@ module Citri
   # RAM or in a spill file. Sessions share them, and one is freed when the last
   # reference to it is released. bytes counts each once.
   class Blocks
-    Block = Struct.new(:bytes, :refs, :snapshots, :at) do
+    # system: whether it is a checkpoint at the end of a system message.
+    Block = Struct.new(:bytes, :refs, :snapshots, :at, :system) do
       # A block equals only itself, whatever it holds.
       def ==(other) = equal?(other)
       def eql?(other) = equal?(other)
@@ -127,8 +128,8 @@ module Citri
   #
   # When the budget is used up, checkpoints go by a virtual clock, which ticks
   # when another conversation than the last one is used. A conversation's end is
-  # worth the time it was last used, its second most important checkpoint one
-  # less, and so on; a shared checkpoint is worth the most that any
+  # worth the time it was last used, the end of its system message one less, its
+  # next most important checkpoint two less, and so on; a shared checkpoint is worth the most that any
   # conversation gives it. The one worth the least goes first, so that a
   # conversation thins out as others are used, and goes with its end.
   #
@@ -149,6 +150,8 @@ module Citri
   # the others, since only that segment's drafter state has to be current
   # (a restored intermediate checkpoint then proposes less until the
   # drafter's window refills, but the target still verifies every token).
+  # It had better be current at @system_end too, where a segment ends if the
+  # request gets a checkpoint there, as new conversations go on from it.
   # decode(ids, boundary, limit, sampling, seed, timings) steps the last
   # prompt token and yields each output token. release_device frees what
   # bind made, prepare_sampling adapts a request's sampling to its prompt,
@@ -233,10 +236,12 @@ module Citri
       @blocks.close
     end
 
+    # system_end: the tokens up to the end of the system message, if there is
+    # one, for a checkpoint that other conversations with it can go on from.
     # key: has no effect (deprecated): the cache goes by the prompt alone.
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, key: nil, timings: nil, &emit)
       turn = Turn.new(false)
-      @gpu.synchronize(turn) { generate_session(ids, limit, sampling, seed, reuse, timings, turn, &emit) }
+      @gpu.synchronize(turn) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
     end
 
     # The device state went while the request waited for the GPU.
@@ -286,7 +291,7 @@ module Citri
       end
     end
 
-    def generate_session(ids, limit, sampling, seed, reuse, timings, turn, &emit)
+    def generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit)
       # Restoring, parking and resuming reuse the state staging that a
       # deferred snapshot may still be reading.
       join_pending_snapshot
@@ -314,13 +319,18 @@ module Citri
       # request cancelled mid-prefill sees a sparser table than before.
       @checkpoint_boundary = boundary
       @checkpoint_start = live_position
+      @system_end = (system_end if reuse && system_end&.between?(1, boundary-1) && state_bytes <= @budget)
+      # It may be there already, from a saved session or a request without one.
+      @checkpoints[@system_end]&.system = true
       # A changed final question can otherwise miss up to SPACING tokens.
       # Split only at an existing 512-token batch boundary, or
       # reuse a matching checkpoint left by an earlier suffix edit.
       @question_edge = nil
       if reuse && boundary >= 16_384
-        edge = ((boundary - 128) / 512) * 512
-        previous = [@checkpoint_start, ((boundary - 1) / SPACING) * SPACING].max
+        # Batches start anew at the last stop before it.
+        last = [((boundary - 1) / SPACING) * SPACING, @system_end || 0].max
+        edge = last + ((boundary - 128 - last) / 512) * 512
+        previous = [@checkpoint_start, last].max
         @question_edge = edge if edge >= previous && (edge - previous) % 512 == 0
       end
       @checkpoint_plan = nil
@@ -345,7 +355,7 @@ module Citri
 
     # What belongs to the request beside its conversation.
     REQUEST_STATE = %i[@request @bound @timings @prompt_end @used @cached_tokens
-                       @checkpoint_boundary @checkpoint_start @checkpoint_plan @question_edge].freeze
+                       @checkpoint_boundary @checkpoint_start @checkpoint_plan @question_edge @system_end].freeze
 
     # For engines to call between prefill batches or decoding rounds, where the
     # target's tokens and the states are all that the conversation has on the
@@ -717,7 +727,9 @@ module Citri
     def least_worth(head, needed)
       worth = {}.compare_by_identity
       count = lambda do |checkpoints, tail, used|
-        PromptCache.by_importance(checkpoints.keys | [tail]).each_with_index do |position,i|
+        system = checkpoints.keys.select { |position| checkpoints[position].system } - [tail]
+        last, *others = PromptCache.by_importance((checkpoints.keys | [tail]) - system)
+        [last, *system, *others].each_with_index do |position,i|
           next unless (block = checkpoints[position])
           # Between equals, the one of the conversation used earlier goes.
           worth[block] = [worth[block], [used-i,used]].compact.max
@@ -811,7 +823,14 @@ module Citri
     # Keep the planning pass and the actual prefill on the same schedule.
     def next_stop(pos)
       stop = [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
-      @question_edge && pos < @question_edge ? [stop, @question_edge].min : stop
+      [@system_end, @question_edge].each { |n| stop = n if n && pos < n && n < stop }
+      stop
+    end
+
+    # The checkpoints that stay once there is one at tail. That of the system
+    # message always does, and is not counted among the others.
+    def surviving(positions, tail)
+      PromptCache.thin_checkpoints(positions - [@system_end], tail) + (positions & [@system_end])
     end
 
     # Positions whose snapshot thinning at @checkpoint_boundary would keep,
@@ -822,8 +841,7 @@ module Citri
       pos = @checkpoint_start
       while pos < @checkpoint_boundary
         stop = next_stop(pos)
-        survivors = PromptCache.thin_checkpoints(kept, stop)
-        kept = kept.select { |n| survivors.include?(n) } + [stop]
+        kept = surviving(kept, stop) + [stop]
         pos = stop
       end
       kept << @question_edge if @question_edge
@@ -831,7 +849,7 @@ module Citri
     end
 
     def checkpoint(position)
-      survivors = PromptCache.thin_checkpoints(@checkpoints.keys,position)
+      survivors = surviving(@checkpoints.keys, position)
       survivors << @question_edge if @question_edge && position == @checkpoint_boundary
       kept = @checkpoints.select { |n,_| survivors.include?(n) }
       if @checkpoint_boundary && !checkpoint_plan[position]
@@ -846,6 +864,7 @@ module Citri
       self.checkpoints = kept
       return unless evict_for(bytes, head: position)
       @checkpoints[position] = snapshot(defer: true)
+      @checkpoints[position].system = true if position == @system_end
     end
   end
 end

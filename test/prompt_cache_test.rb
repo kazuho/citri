@@ -227,13 +227,13 @@ class PromptCacheTest < Minitest::Test
         shared = Array.new(9000) { rng.rand(1000) }
         prompts = Array.new(12) { |i| shared.first([9000, 8500, 300][i%3]) + Array.new(1+rng.rand(9000)) { rng.rand(1000) } }
         prompts << prompts.first << prompts.first
-        reply = ->(c, ids) { [].tap { |out| c.generate(ids, 30, sampling: nil, seed: 1, reuse: true) { |t| out << t } } }
+        reply = ->(c, ids, system_end = nil) { [].tap { |out| c.generate(ids, 30, sampling: nil, seed: 1, reuse: true, system_end: system_end) { |t| out << t } } }
         alone = prompts.map { |ids| TurnCache.new(Target.new, storage: :ram, ram_mib: 0).then { |c| reply.(c, ids) } }
         c = TurnCache.new(Target.new, storage: storage)
         c.instance_variable_set(:@budget, budget)
         slice(c, 0)
         replies = together(c, prompts.size) do |i|
-          reply.(c, prompts[i])
+          reply.(c, prompts[i], [300, 8500, nil][i%3])
         end
         assert_equal alone, replies
         assert_operator c.instance_variable_get(:@blocks).bytes, :<=, budget
@@ -347,7 +347,7 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def ask(c, ids, limit = 30, sampling: nil) = [].tap { |out| c.generate(ids, limit, sampling: sampling, seed: 1, reuse: true) { |t| out << t } }
+  def ask(c, ids, limit = 30, sampling: nil, system_end: nil) = [].tap { |out| c.generate(ids, limit, sampling: sampling, seed: 1, reuse: true, system_end: system_end) { |t| out << t } }
   def alone(ids, limit = 30) = ask(TurnCache.new(Target.new, storage: :ram, ram_mib: 0), ids, limit)
 
   def test_conversations_in_slots_do_not_move
@@ -415,7 +415,7 @@ class PromptCacheTest < Minitest::Test
       c.instance_variable_set(:@budget, budget)
       slice(c, 0)
       2.times do
-        assert_equal prompts.map { |ids| alone(ids) }, together(c, prompts.size) { |i| ask(c, prompts[i], sampling: i) }
+        assert_equal prompts.map { |ids| alone(ids) }, together(c, prompts.size) { |i| ask(c, prompts[i], sampling: i, system_end: [300, 8500, nil][i%3]) }
         assert_operator c.instance_variable_get(:@blocks).bytes, :<=, budget
         assert c.instance_variable_get(:@sessions).none?(&:paused)
         verify(c)
@@ -760,6 +760,106 @@ class PromptCacheTest < Minitest::Test
       assert_equal 0, warm(c, long, reuse: false)
       c
     end
+  end
+
+  def test_a_new_conversation_goes_on_from_the_system_message
+    each_storage do |storage|
+      # Short, long, and past the last multiple of SPACING.
+      [20, 3000, 11_000, 17_000].each do |size|
+        c = cache(storage: storage)
+        stops = []
+        c.define_singleton_method(:prefill_segment) { |ids, pos, stop, timings| stops << stop; super(ids, pos, stop, timings) }
+        ask = lambda do |ids, system_end = size|
+          c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: system_end)
+          verify(c)
+          c.cached_tokens
+        end
+        system = Array.new(size) { |i| i % 7 }
+        first = system + [10]*900
+        assert_equal 0, ask.(first)
+        assert_includes stops, size
+        assert_equal size, ask.(system + [11]*900)
+        assert_equal size, ask.(system + [12]*900)
+        # It stays when a conversation grows, and is there only once.
+        [9000, 30_000, 70_000].each { |n| ask.(system + [12]*n) }
+        assert_includes c.instance_variable_get(:@checkpoints), size
+        assert_equal size, ask.(system + [13]*900)
+        assert_equal first.size-1, ask.(first)
+        blocks = c.instance_variable_get(:@sessions).filter_map { |s| s.checkpoints[size] } + [c.instance_variable_get(:@checkpoints)[size]]
+        assert_equal 1, blocks.uniq(&:object_id).size
+        c.close
+      end
+      nil
+    end
+  end
+
+  # The other checkpoints are those that there are without it.
+  def test_the_system_message_adds_one_checkpoint
+    prompts = [100, 9000, 20_000, 60_000, 60_500, 90_000].map { |n| [1]*3000 + [2]*n }
+    tables = [nil, 3000].map do |system_end|
+      c = cache
+      prompts.map do |ids|
+        c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: system_end)
+        c.instance_variable_get(:@checkpoints).keys.sort
+      end
+    ensure
+      c&.close
+    end
+    assert_equal tables[0], tables[1].map { |positions| positions - [3000] }
+    assert(tables[1].all? { |positions| positions.include?(3000) })
+  end
+
+  # When the budget is used up, the other checkpoints of a long conversation
+  # go before that of its system message, which goes before its end.
+  def test_the_system_message_outlasts_all_but_the_end
+    each_storage do |storage|
+      target = Target.new
+      def target.state_bytes = 1_000_000
+      def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(1_000_000, '.')],@tokens.last]
+      c = cache(target, storage: storage)
+      positions = -> { c.instance_variable_get(:@checkpoints).keys.sort }
+      ask = ->(ids, system_end) { c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: system_end); verify(c); c.cached_tokens }
+      long = [1]*7000 + [2]*53_000
+      # As if from a saved session: the mark comes with the next request.
+      ask.(long.first(7001), nil)
+      assert_equal 7000, ask.(long, 7000)
+      assert_operator positions.call.size, :>, 5
+      4.downto(1) do |count|
+        c.instance_variable_set(:@budget, count*1_000_000 + 500_000)
+        c.send(:evict_for, 0)
+        assert_equal count, positions.call.size
+        assert_equal count > 1, positions.call.include?(7000)
+        assert_includes positions.call, 59_999
+      end
+      c.instance_variable_set(:@budget, 4_500_000)
+      assert_equal 0, ask.([1]*7000 + [3]*100, 7000)
+      assert_equal 7000, ask.([1]*7000 + [4]*100, 7000)
+      c
+    end
+  end
+
+  def test_when_there_is_no_checkpoint_of_the_system_message
+    [[nil, {}], [0, {}], [899, {}], [900, {}], [5000, {}], [300, {reuse: false}], [300, {ram_mib: 0}]].each do |system_end, options|
+      c = cache(ram_mib: options.fetch(:ram_mib, 1))
+      stops = []
+      c.define_singleton_method(:prefill_segment) { |ids, pos, stop, timings| stops << stop; super(ids, pos, stop, timings) }
+      c.generate([1]*900, 0, sampling: nil, seed: 1, reuse: options.fetch(:reuse, true), system_end: system_end)
+      assert_equal [899], stops
+    ensure
+      c&.close
+    end
+  end
+
+  def test_the_question_edge_after_a_long_system_message
+    c = cache
+    ask = ->(ids) { c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: 17_001); verify(c); c.cached_tokens }
+    prompt = [1]*17_001 + [2]*6000
+    assert_equal 0, ask.(prompt + [3]*50)
+    edge = 17_001 + 11*512
+    assert_equal edge, ask.(prompt + [4]*50)
+    assert_equal edge, ask.(prompt + [5]*50)
+  ensure
+    c&.close
   end
 
   class SessionCache < Cache
