@@ -197,7 +197,7 @@ module Citri
   # resume or release. Otherwise, and for parking, the cache calls snapshot.
   class PromptCache
     Cancelled = Citri::Cancelled
-    SPACING = 8192
+    SPACING = Integer(ENV.fetch('CITRI_CACHE_SPACING','8192'))
     # checkpoints: blocks by position, the last one at the end of tokens.
     # pieces: [from, to, block], from 0 to the end of tokens.
     # used: when the virtual clock says it was used. paused: whether a request
@@ -851,8 +851,14 @@ module Citri
     end
 
     # Keep the planning pass and the actual prefill on the same schedule.
+    ADAPTIVE = ENV['CITRI_ADAPTIVE_SPACING'] == '1'
     def next_stop(pos)
-      stop = [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
+      stop = if ADAPTIVE
+        seg = [[pos / 2, SPACING].max, 16_384].min / 512 * 512
+        [@checkpoint_boundary, pos + seg].min
+      else
+        [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
+      end
       [@system_end, @question_edge].each { |n| stop = n if n && pos < n && n < stop }
       stop
     end
