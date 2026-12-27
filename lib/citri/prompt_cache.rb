@@ -323,14 +323,17 @@ module Citri
 
     def generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit)
       # Restoring, parking and resuming reuse the state staging that a
-      # deferred snapshot may still be reading.
-      join_pending_snapshot
+      # deferred snapshot may still be reading; those paths join it
+      # (park, beginning, resume and restore below). A same-conversation
+      # continuation writes no staging, so it need not wait for the
+      # end-of-request snapshot of the previous turn.
       sampling = prepare_sampling(sampling, ids)
       boundary = ids.size - 1
       @bound, @timings, @request = [sampling, boundary], timings, turn
       bind(*@bound, **on) if on.empty? || !@target
       position = select_session(ids,boundary,reuse)
       unless position == live_position
+        join_pending_snapshot
         restore(position)
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
@@ -375,6 +378,7 @@ module Citri
         return
       end
       decode(ids, boundary, limit, sampling, seed, timings, **on, &emit)
+      eager_snapshot
     rescue Cancelled, Lost
       raise
     rescue StandardError
@@ -560,7 +564,15 @@ module Citri
     def common(tokens, ids, boundary)
       n = 0
       max = [tokens.size,boundary].min
-      n += 1 while n < max && ids[n] == tokens[n]
+      while n < max
+        step = [4096, max-n].min
+        if tokens[n,step] == ids[n,step]
+          n += step
+        else
+          n += 1 while n < max && ids[n] == tokens[n]
+          break
+        end
+      end
       n
     end
 
@@ -674,6 +686,7 @@ module Citri
       self.checkpoints = {}
       trim_pieces(0)
       @checkpoints, @pieces = checkpoints, pieces
+      join_pending_snapshot
       restore(position)
     ensure
       # A session that ids leave before its end stays.
@@ -786,6 +799,31 @@ module Citri
         @blocks.release(resident.checkpoints.delete(position)) if position
       end
       self.checkpoints = @checkpoints.reject { |_,other| other.equal?(block) }
+    end
+
+    # Snapshot the tail state deferred at the end of a request, so that
+    # parking this conversation for the next, different one does not pay
+    # the ~140 MiB state copy inside that request's TTFT. The bytes are
+    # exactly what park would snapshot later; if the next request simply
+    # continues this conversation, nothing waits for the thread (see
+    # generate_session) and the checkpoint is dropped by thinning or
+    # reused as the park checkpoint. Budget handling mirrors checkpoint().
+    def eager_snapshot
+      size = live_tokens.size
+      return if size.zero? || @checkpoints.key?(size)
+      return if state_bytes > @budget
+      return unless evict_for(state_bytes, head: size)
+      @checkpoints[size] = snapshot(defer: true)
+      # Also save the K/V pieces park would transfer, under the same
+      # budget rule park applies, so a switch pays neither copy.
+      saved = saved_kv
+      if saved < size && @target.kv_bytes(size)+state_bytes <= @budget
+        bytes = @target.kv_bytes(size)-@target.kv_bytes(saved)
+        save_pieces(saved, size) if evict_for(bytes, head: size, own: false)
+      end
+    rescue StandardError
+      # An optimisation only: park snapshots synchronously as before.
+      nil
     end
 
     # Keeps the conversation on the device as a session, if the budget allows.
