@@ -381,9 +381,19 @@ module Citri
         @question_edge = edge if edge >= previous && (edge - previous) % 512 == 0
       end
       @checkpoint_plan = nil
+      prefill_end = boundary
       while live_position < boundary
         pos = live_position
         stop = next_stop(pos)
+        # Keep the original checkpoint plan. A fused decoder snapshots the
+        # state at boundary, immediately before the final prompt token.
+        if stop == boundary && !limit.zero?
+          prefill_end = boundary - fused_tail(ids, pos, boundary)
+          if prefill_end < boundary
+            prefill_segment(ids, pos, prefill_end, timings, **on) if pos < prefill_end
+            break
+          end
+        end
         prefill_segment(ids, pos, stop, timings, **on)
         checkpoint(stop)
       end
@@ -391,7 +401,7 @@ module Citri
         timings&.finish_prompt
         return
       end
-      decode(ids, boundary, limit, sampling, seed, timings, **on, &emit)
+      decode(ids, prefill_end, limit, sampling, seed, timings, **on, &emit)
     rescue Cancelled, Lost
       raise
     rescue StandardError
@@ -500,6 +510,7 @@ module Citri
 
     def prepare_sampling(sampling, _ids) = sampling
     def begin_prompt; end
+    def fused_tail(_ids, _pos, _boundary) = 0
     def release_device; end
 
     def release_graph

@@ -1154,4 +1154,94 @@ class PromptCacheTest < Minitest::Test
     assert_equal value, Citri::SessionFile.decode(JSON.parse(JSON.generate(Citri::SessionFile.encode(value))))
     assert_raises(ArgumentError) { Citri::SessionFile.encode(Object.new) }
   end
+
+  # An engine that folds up to 15 trailing prompt tokens with ids.last into decode.
+  class FusedTailCache < Cache
+    attr_reader :prefills, :decoded
+
+    def initialize(target, max_tail = 15, **options)
+      super(target, **options)
+      @max_tail = max_tail
+      @prefills, @decoded = [], []
+    end
+
+    private
+
+    def fused_tail(ids, pos, boundary)
+      return 0 if pos >= boundary
+      tail = (ids.size - pos - 1) % (@max_tail + 1)
+      return 0 if tail.zero?
+      from = boundary - tail
+      return 0 if @system_end && from < @system_end
+      tail
+    end
+
+    def prefill_segment(ids, pos, stop, timings)
+      @prefills << [pos, stop]
+      super
+    end
+
+    def decode(ids, boundary, limit, _sampling, _seed, timings)
+      slice = ids[boundary..]
+      @decoded << [boundary, slice.size]
+      if slice.size > 1
+        @target.prefill(slice[0...-1]) { |_, _| }
+        checkpoint(ids.size - 1)
+      end
+      @target.prefill([ids.last]) { |_, _| }
+      timings&.finish_prompt
+      limit.times { |i| yield(900 + i) }
+    end
+  end
+
+  def test_fused_tail_skips_short_prefill_and_preserves_checkpoints
+    t = Target.new
+    c = FusedTailCache.new(t, 15, storage: :ram)
+    # 1. Initial 100-token prompt: 100 % 16 = 4 -> prefill 0...96, decode 96..99 (4 tokens)
+    ids1 = (1..100).to_a
+    out = []
+    c.generate(ids1, 2, sampling: nil, seed: 1, reuse: true) { |tok| out << tok }
+    assert_equal [[0, 96]], c.prefills
+    assert_equal [[96, 4]], c.decoded
+    assert_equal [900, 901], out
+    assert_equal ids1, t.tokens
+    assert_equal [99], c.instance_variable_get(:@checkpoints).keys
+
+    # 2. Multi-turn continuation adding 12 new tokens (<= 16): zero prefill_segment calls!
+    c.prefills.clear
+    c.decoded.clear
+    ids2 = ids1 + (201..212).to_a
+    c.generate(ids2, 1, sampling: nil, seed: 1, reuse: true) { |_| }
+    assert_empty c.prefills
+    assert_equal [[100, 12]], c.decoded
+    assert_equal ids2, t.tokens
+
+    # 3. An exact retry resumes immediately before the final token.
+    c.prefills.clear
+    c.decoded.clear
+    c.generate(ids2, 1, sampling: nil, seed: 1, reuse: true) { |_| }
+    assert_equal 111, c.cached_tokens
+    assert_empty c.prefills
+    assert_equal [[111, 1]], c.decoded
+    assert_equal ids2, t.tokens
+
+    # 4. limit == 0 (warm-only) never fuses, prefilling up to boundary = ids.size - 1
+    c.prefills.clear
+    c.decoded.clear
+    ids3 = ids2 + (301..310).to_a
+    c.generate(ids3, 0, sampling: nil, seed: 1, reuse: true)
+    assert_equal [[112, ids3.size - 1]], c.prefills
+    assert_empty c.decoded
+
+    # 5. system_end inside the tail prevents fusing across the system checkpoint
+    c2 = FusedTailCache.new(Target.new, 15, storage: :ram)
+    ids_sys = (1..100).to_a
+    c2.generate(ids_sys, 1, sampling: nil, seed: 1, reuse: true, system_end: 98) { |_| }
+    assert_equal [[0, 98]], c2.prefills
+    assert_equal [[98, 2]], c2.decoded
+    assert_includes c2.instance_variable_get(:@checkpoints).keys, 98
+  ensure
+    c&.close
+    c2&.close
+  end
 end
