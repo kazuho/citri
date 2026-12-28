@@ -144,8 +144,10 @@ class OpenAITest < Minitest::Test
     engine = Engine.new
     quiet { 3.times { post(engine, '/v1/completions', prompt: 'x') } }
     assert_equal 3, engine.requests.map { |r, _| r.seed }.uniq.size
-    status, _, body = post(engine, '/v1/completions', prompt: 'x' * 16)
+    status, _headers, body = nil, nil, nil
+    _out, log = capture_io { status, _headers, body = post(engine, '/v1/completions', prompt: 'x' * 16) }
     assert_equal [400, 'prompt has 16 tokens with a context size of 16'], [status, JSON.parse(body).dig('error', 'message')]
+    assert_includes log, 'citri: rejecting request (400): prompt has 16 tokens with a context size of 16'
   end
 
   def test_rejects_bad_requests_before_streaming

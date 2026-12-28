@@ -174,6 +174,7 @@ module Citri
     rescue JSON::ParserError
       openai_error(400, 'Invalid JSON')
     rescue ArgumentError => e
+      warn "citri: rejecting request (400): #{e.message}"
       openai_error(400, e.message)
     rescue StandardError => e
       warn "citri: #{e.full_message}"
