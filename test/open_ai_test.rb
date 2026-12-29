@@ -217,8 +217,22 @@ class OpenAITest < Minitest::Test
     writes = 0
     socket.define_singleton_method(:write) { |data| (writes += 1) == 2 ? raise(Errno::EPIPE) : data.bytesize }
     socket.define_singleton_method(:close) { }
-    quiet { body.call(socket) }
+    assert_raises(Citri::Cancelled) { quiet { body.call(socket) } }
     assert_equal 2, writes
+  end
+
+  def test_disconnect_on_done_raises_cancelled
+    engine = Engine.new(pieces: %w[a])
+    env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
+                                    'CONTENT_TYPE' => 'application/json')
+    _, _, body = engine.call(env)
+    socket = Object.new
+    socket.define_singleton_method(:write) do |data|
+      raise Errno::EPIPE if data == "data: [DONE]\n\n"
+      data.bytesize
+    end
+    socket.define_singleton_method(:close) { }
+    assert_raises(Citri::Cancelled) { quiet { body.call(socket) } }
   end
 
   def test_server_routes_api_and_ui_files

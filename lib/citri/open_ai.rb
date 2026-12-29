@@ -411,13 +411,12 @@ module Citri
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         write.call("data: [DONE]\n\n")
-      rescue Cancelled
-        # The client closed the stream.
       ensure
         queue&.push(:end)
         writer&.join
         stream.close rescue nil
         response_sent
+        raise Cancelled if gone && !$!
       end
       [200, {'content-type' => 'text/event-stream', 'cache-control' => 'no-cache'}, body]
     end
