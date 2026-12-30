@@ -214,9 +214,12 @@ module Citri
     attr_reader :cached_tokens
 
     # sessions: has no effect (deprecated, as is @session_limit, which engines
-    # for citri 0.1 pass to park).
-    def initialize(capacity, sessions: nil, ram_mib: 1024, storage: :ram)
+    # for citri 0.1 pass to park). spacing: the least distance between
+    # checkpoints, a multiple of the 512 tokens of a prefill batch.
+    def initialize(capacity, sessions: nil, ram_mib: 1024, storage: :ram, spacing: SPACING)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
+      raise ArgumentError, 'cache-spacing must be a positive multiple of 512' unless spacing.positive? && (spacing % 512).zero?
+      @spacing = spacing
       @file_backed = storage == :file
       @budget = ram_mib*1024**2
       @blocks = Blocks.new(@file_backed)
@@ -369,13 +372,13 @@ module Citri
       @system_end = (system_end if reuse && system_end&.between?(1, boundary-1) && state_bytes <= @budget)
       # It may be there already, from a saved session or a request without one.
       @checkpoints[@system_end]&.system = true
-      # A changed final question can otherwise miss up to SPACING tokens.
+      # A changed final question can otherwise miss up to @spacing tokens.
       # Split only at an existing 512-token batch boundary, or
       # reuse a matching checkpoint left by an earlier suffix edit.
       @question_edge = nil
       if reuse && boundary >= 16_384
         # Batches start anew at the last stop before it.
-        last = [((boundary - 1) / SPACING) * SPACING, @system_end || 0].max
+        last = [((boundary - 1) / @spacing) * @spacing, @system_end || 0].max
         edge = last + ((boundary - 128 - last) / 512) * 512
         previous = [@checkpoint_start, last].max
         @question_edge = edge if edge >= previous && (edge - previous) % 512 == 0
@@ -884,16 +887,16 @@ module Citri
     end
 
     # The gap between neighboring checkpoints may grow with their distance from
-    # the tail: at most max(SPACING, GROWTH*(tail-newer)), with position 0 as an
+    # the tail: at most max(spacing, GROWTH*(tail-newer)), with position 0 as an
     # implicit checkpoint. Allowances only grow as the tail advances, so a
     # dropped position is never needed again, and rewinding d tokens re-prefills
-    # at most max(SPACING, GROWTH*d) tokens.
+    # at most max(spacing, GROWTH*d) tokens.
     GROWTH = 0.5
-    def self.thin_checkpoints(positions, tail)
+    def self.thin_checkpoints(positions, tail, spacing = SPACING)
       kept = [tail]
       older = positions.select { |n| n < tail }.sort.reverse
       older.each_with_index do |n,i|
-        kept << n if kept.last - (older[i+1] || 0) > [SPACING, GROWTH*(tail-kept.last)].max
+        kept << n if kept.last - (older[i+1] || 0) > [spacing, GROWTH*(tail-kept.last)].max
       end
       kept.drop(1)
     end
@@ -917,7 +920,7 @@ module Citri
 
     # Keep the planning pass and the actual prefill on the same schedule.
     def next_stop(pos)
-      stop = [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
+      stop = [@checkpoint_boundary, (pos / @spacing + 1) * @spacing].min
       [@system_end, @question_edge].each { |n| stop = n if n && pos < n && n < stop }
       stop
     end
@@ -925,7 +928,7 @@ module Citri
     # The checkpoints that stay once there is one at tail. That of the system
     # message always does, and is not counted among the others.
     def surviving(positions, tail)
-      PromptCache.thin_checkpoints(positions - [@system_end], tail) + (positions & [@system_end])
+      PromptCache.thin_checkpoints(positions - [@system_end], tail, @spacing) + (positions & [@system_end])
     end
 
     # Positions whose snapshot thinning at @checkpoint_boundary would keep,
