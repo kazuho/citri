@@ -721,6 +721,23 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_a_smaller_spacing_reuses_more_after_an_edit
+    each_storage do |storage|
+      caches = [{}, {spacing: 2048}].map { |options| cache(storage: storage, **options) }
+      ids = Array.new(23_613, 1)
+      edited = ids.dup.tap { |a| a[22_625] = 2 }
+      far = ids.dup.tap { |a| a[3000] = 2 }
+      caches.each { |c| assert_equal 0, warm(c, ids) }
+      assert_equal [16_384, 22_528], caches.map { |c| warm(c, edited) }
+      # Far from the end, the distance between checkpoints has grown.
+      assert_equal [0, 0], caches.map { |c| warm(c, far) }
+      caches.first
+    ensure
+      caches&.last&.close
+    end
+    [0, -512, 1000].each { |n| assert_raises(ArgumentError) { cache(spacing: n) } }
+  end
+
   def test_append_keeps_the_normal_end_of_prompt_checkpoint
     each_storage do |storage|
       c = cache(storage: storage)
