@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'stringio'
+require 'timeout'
 require 'tmpdir'
 require 'rack/mock_request'
 require_relative '../lib/citri/open_ai'
@@ -208,17 +209,42 @@ class OpenAITest < Minitest::Test
     end
   end
 
-  def test_disconnect_raises_cancelled_inside_the_engine
-    engine = Engine.new(pieces: %w[a b c d])
+  # Streams a completion to a socket whose write fails at the given text.
+  def stream_until_failure(engine, text)
     env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
                                     'CONTENT_TYPE' => 'application/json')
     _, _, body = engine.call(env)
+    finish, sent, closed = nil, 0, false
+    engine.observe { |event, fields| finish = fields[:finish] if event == :finish }
+    engine.define_singleton_method(:response_sent) { sent += 1 }
     socket = Object.new
-    writes = 0
-    socket.define_singleton_method(:write) { |data| (writes += 1) == 2 ? raise(Errno::EPIPE) : data.bytesize }
-    socket.define_singleton_method(:close) { }
-    quiet { body.call(socket) }
-    assert_equal 2, writes
+    socket.define_singleton_method(:write) { |data| data.include?(text) ? raise(Errno::EPIPE) : data.bytesize }
+    socket.define_singleton_method(:close) { closed = true }
+    _, err = capture_io { assert_raises(Errno::EPIPE) { body.call(socket) } }
+    refute_includes err, 'terminated with exception'
+    assert_equal [1, true], [sent, closed]
+    finish
+  end
+
+  # The engine sees Cancelled, and the server the error of the write.
+  def test_a_failed_write_cancels_and_reaches_the_server
+    engine = Engine.new
+    cancelled = false
+    engine.define_singleton_method(:complete) do |_, _, _, timings, &emit|
+      timings.start_prompt(1, 0)
+      timings.advance_prompt(1)
+      timings.finish_prompt
+      loop { timings.record_token; emit.call(:content, 'piece'); sleep 0.001 }
+    rescue Citri::Cancelled
+      cancelled = true
+      raise
+    end
+    assert_equal 'disconnect', Timeout.timeout(10) { stream_until_failure(engine, 'piece') }
+    assert cancelled
+  end
+
+  def test_a_failure_of_the_last_write_reaches_the_server
+    assert_equal 'stop', stream_until_failure(Engine.new(pieces: %w[a b]), '[DONE]')
   end
 
   def test_server_routes_api_and_ui_files

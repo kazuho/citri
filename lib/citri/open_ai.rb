@@ -369,17 +369,17 @@ module Citri
         # A thread writes, so that a slow client does not hold up the engine.
         # The chat UI abandons a stream that sends nothing for a few seconds, as
         # while the model loads or a long prompt fills; SSE comments keep it alive.
+        # When a write fails, the thread ends: that cancels the generation, and
+        # joining the thread raises the error to the server.
         queue = Queue.new
-        gone = false
         writer = Thread.new do
+          Thread.current.report_on_exception = false
           while (data = queue.pop(timeout: KEEPALIVE_SECONDS) || ": keepalive\n\n") != :end
             stream.write(data)
           end
-        rescue SystemCallError, IOError
-          gone = true
         end
         write = lambda do |data|
-          raise Cancelled if gone
+          raise Cancelled unless writer.alive?
           queue << data
         end
         send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
@@ -392,7 +392,7 @@ module Citri
         chunk.call(:role, 'assistant', nil) if chat
         # With return_progress, report prefill progress as llama-server does.
         progress.on_progress = lambda do |fields|
-          raise Cancelled if gone
+          raise Cancelled unless writer.alive?
           if report
             choice = chat ? {delta: {}} : {text: ''}
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
@@ -412,12 +412,15 @@ module Citri
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         write.call("data: [DONE]\n\n")
       rescue Cancelled
-        # The client closed the stream.
+        # A write failed; join raises its error.
       ensure
-        queue&.push(:end)
-        writer&.join
-        stream.close rescue nil
-        response_sent
+        begin
+          queue&.push(:end)
+          writer&.join
+        ensure
+          stream.close rescue nil
+          response_sent
+        end
       end
       [200, {'content-type' => 'text/event-stream', 'cache-control' => 'no-cache'}, body]
     end
