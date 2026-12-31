@@ -803,30 +803,32 @@ module Citri
     # tokens to prefill again without it, from the one before it, for each input
     # or output since. A conversation goes with its end, which is therefore
     # worth all that no other one has. The end of the system message comes just
-    # after that of the whole conversation, as others start from it. A shared
-    # checkpoint is worth the most that any conversation gives it, and between
-    # equals, that of the conversation used earlier goes.
+    # after that of the whole conversation, as others start from it. What the
+    # conversations that share a checkpoint give it adds up, as any of them may
+    # go back there. Between equals, that of the conversation used earlier goes.
     def least_worth(head, needed)
-      worth = {}.compare_by_identity
+      worth = Hash.new { |h, block| h[block] = [0, 0] }.compare_by_identity
       count = lambda do |checkpoints, tail, used, ends|
         since = @clock-used
         rate = ->(tokens) { since.zero? ? Float::MAX : tokens.fdiv(since) }
         previous = shared = 0
         checkpoints.sort.each do |position,block|
           value = if position == tail
-                    # Another conversation that goes on from here counts it.
-                    block.refs > 1 && since.positive? ? 0 : rate.(tail-shared)
+                    # Others that go on from here keep what is before it.
+                    rate.(tail-(block.refs > 1 ? previous : shared))
                   elsif block.system then rate.(tail)*0.999
                   else (position-previous).fdiv([since+ends.count { |n| n > position }, 1].max)
                   end
-          worth[block] = [worth[block], [value,used]].compact.max
+          sum, last = worth[block]
+          worth[block] = [sum+value, [last,used].max]
           previous = position
           shared = position if block.refs > 1
         end
       end
       @sessions.each { |session| count.call(session.checkpoints, session.tokens.size, session.used, session.ends) }
       @residents.each { |slot, resident| count.call(resident.checkpoints, tokens_in(slot).size, resident.used, resident.ends) }
-      count.call(@checkpoints, head, @used, @ends) if head
+      # As a session, it has been counted.
+      count.call(@checkpoints, head, @used, @ends) if head && !@saved
       needed += @sessions.select(&:paused).map { |session| session.checkpoints[session.tokens.size] }
       worth.reject { |block,_| needed.include?(block) }.min_by(&:last)&.first
     end

@@ -789,6 +789,26 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # Any of the conversations that branch off somewhere may go back there, so
+  # six outweigh one that was used later.
+  def test_where_more_conversations_branch_off_is_worth_more
+    each_storage do |storage|
+      c = cache(target = heavy_target, storage: storage)
+      c.instance_variable_set(:@budget, 10_000_000)
+      16.times { warm(c, target.tokens + [1]*1001) }
+      trunk, points = target.tokens.dup, checkpoints(c).sort
+      many, one = points[7], points[11]
+      6.times { |i| assert_equal many, warm(c, trunk.first(many) + [2+i]*1001) }
+      assert_equal one, warm(c, trunk.first(one) + [8]*1001)
+      10.times { warm(c, target.tokens + [9]*1001) }
+      tables = c.instance_variable_get(:@sessions).map(&:checkpoints) << c.instance_variable_get(:@checkpoints)
+      others = tables.flat_map { |table| table.reject { |n, _| [many, one].include?(n) }.values }
+      # Both have the same tokens before them. The first to go of the two:
+      assert_same tables.last[one], c.send(:least_worth, target.position, others)
+      c
+    end
+  end
+
   def test_append_keeps_the_normal_end_of_prompt_checkpoint
     each_storage do |storage|
       c = cache(storage: storage)
