@@ -128,34 +128,22 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  # With checkpoints that take most of the budget, the conversations used last
-  # keep more of theirs, and all of them their end.
-  def test_conversations_thin_out_by_a_virtual_clock
+  # The conversations used last keep more of their checkpoints, and all of
+  # them their end.
+  def test_conversations_thin_out_as_others_are_used
     each_storage do |storage|
-      target = Target.new
-      def target.state_bytes = 100_000
-      def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(100_000, '.')],@tokens.last]
-      def target.kv_bytes(n) = n/1000*8
-      def target.transfer_kv(n,kv,stored_tokens=nil,from:0)
-        stored_tokens ? @rows[from,n-from] = Marshal.load(@kept[kv.first.unpack1('Q')]) : kv << [keep(Marshal.dump(@rows[from...n]))].pack('Q')
-      end
-      def target.keep(rows) = (@kept ||= []).push(rows).size-1
-      c = cache(target, storage: storage)
-      c.instance_variable_set(:@budget, 1_250_000) # 12 checkpoints
-      chats = 5.times.map { |i| Array.new(60_000, i) }
-      chats.each { |ids| assert_equal 0, warm(c, ids) }
+      c = cache(target = heavy_target, storage: storage)
+      c.instance_variable_set(:@budget, 2_050_000) # 20 checkpoints
+      chats = 4.times.map { |i| [i]*2000 }
+      chats.each_with_index { |ids, i| 10.times { chats[i] = ids += [i]*1000; warm(c, ids) } }
       counts = lambda do
         sessions = c.instance_variable_get(:@sessions).sort_by(&:used)
-        sessions.map { |s| [s.tokens.first, s.checkpoints.size] } + [[target.tokens.first, c.instance_variable_get(:@checkpoints).size]]
+        sessions.map { |s| s.checkpoints.size } << checkpoints(c).size
       end
-      # Worth 5 to 1, 4 to 1, 3 and 2, and 2: between equals, the one used
-      # earlier went.
-      assert_equal [[1,1],[2,2],[3,4],[4,5]], counts.call
-      # Going on with one conversation does not age the others.
-      before = counts.call.first(3)
-      5.times { |i| warm(c, target.tokens + [9, i]) }
-      assert_equal before, counts.call.first(3)
-      assert_equal 59_999, warm(c, chats[1])
+      assert_equal 20, counts.call.sum
+      assert_equal counts.call.sort, counts.call
+      assert_operator counts.call.first, :<, counts.call.last
+      chats.first(3).each { |ids| assert_equal ids.size-1, warm(c, ids) }
       c
     end
   end
@@ -379,6 +367,7 @@ class PromptCacheTest < Minitest::Test
     each_storage do |storage|
       c = SlotCache.new(2, storage: storage)
       shared = Array.new(20_000) { |i| i%997 }
+      c.generate(shared.first(16_385), 0, sampling: nil, seed: 1, reuse: true)
       ask(c, shared + [1]*3000)
       ask(c, shared + [2]*3000)
       assert_equal 16_384, c.cached_tokens
@@ -512,12 +501,6 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_checkpoints_by_importance
-    order = Citri::PromptCache.by_importance([8192, 24_576, 40_960, 49_152, 58_880, 59_999])
-    assert_equal [59_999, 58_880, 49_152, 40_960, 24_576, 8192], order
-    assert_equal [5], Citri::PromptCache.by_importance([5])
-  end
-
   # Two conversations after the same beginning, as of two agents.
   def test_a_shared_beginning_is_stored_and_moved_once
     each_storage do |storage|
@@ -525,7 +508,8 @@ class PromptCacheTest < Minitest::Test
       c = cache(target, storage: storage)
       system = Array.new(30_000, 1)
       a, b = system+Array.new(3000, 2), system+Array.new(3000, 3)
-      assert_equal 0, warm(c, a)
+      assert_equal 0, warm(c, a.first(24_577))
+      assert_equal 24_576, warm(c, a)
       assert_equal 24_576, warm(c, b)
       # The first session's K/V went to host memory whole, and nothing back.
       assert_equal a.size-1, target.moved
@@ -598,7 +582,8 @@ class PromptCacheTest < Minitest::Test
     each_storage do |storage|
       c = cache(storage: storage)
       ids = (0...17000).to_a
-      assert_equal 0,warm(c, ids)
+      assert_equal 0,warm(c, ids.first(8193))
+      assert_equal 8192,warm(c, ids)
       edit = ids.dup
       edit[12000] = -1
       assert_equal 8192,warm(c, edit)
@@ -614,7 +599,8 @@ class PromptCacheTest < Minitest::Test
       a = Array.new(20000,1)
       b = Array.new(20000,2)
       b[0,9000] = a.first(9000)
-      assert_equal 0,warm(c, a)
+      assert_equal 0,warm(c, a.first(8193))
+      assert_equal 8192,warm(c, a)
       assert_equal 8192,warm(c, b)
       assert_equal 19999,warm(c, a)
       assert_equal 19999,warm(c, b)
@@ -628,7 +614,8 @@ class PromptCacheTest < Minitest::Test
       c = cache(storage: storage)
       a = Array.new(20000,1)
       b = Array.new(20000,2)
-      assert_equal 0,warm(c, a)
+      assert_equal 0,warm(c, a.first(8193))
+      assert_equal 8192,warm(c, a)
       assert_equal 0,warm(c, b)
       # Shorter branch sharing a prefix partially resumes parked a...
       assert_equal 8192,warm(c, a.first(10000))
@@ -695,47 +682,111 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  # Checkpoints thin out with distance from the tail. The kept set stays valid
-  # as the tail advances, so a dropped position is never needed again, and a
-  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
-  def test_checkpoints_thin_out_geometrically_from_the_tail
-    spacing = Citri::PromptCache::SPACING
-    growth = Citri::PromptCache::GROWTH
-    thin = Citri::PromptCache.method(:thin_checkpoints)
-    {32 => 12, 128 => 16}.each do |blocks,limit|
-      set = []
-      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
-      tails.each do |tail|
-        kept = thin.(set,tail)
-        assert_empty kept - set
-        set = kept << tail
-        # Every later tail accepts the current set without changes.
-        assert_equal set - [tail], thin.(set - [tail],tail) if tail == tails.last
+  # Every request's end and every response's end stays while there is room.
+  def test_a_checkpoint_where_each_input_and_output_ends
+    each_storage do |storage|
+      c = cache(target = Target.new, storage: storage)
+      ids, ends = [1]*50, []
+      50.times do |i|
+        reply(c, target, ids, 5+i)
+        ends << ids.size-1 << target.position
+        ids = target.tokens + [2, 3+i]
       end
-      tail = tails.last
-      assert_operator set.size, :<=, limit
-      (spacing...tail).step(997) do |r|
-        nearest = ([0] + set.select { |n| n <= r }).max
-        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
-      end
+      verify(c)
+      # The last response's end gets one when the next request comes.
+      assert_equal ends[0..-2], checkpoints(c).sort
+      # Back to the end of any of them.
+      [90, 71, 40, 1].each { |i| assert_equal ends[i], warm(c, target.tokens.first(ends[i]) + [99, 99]) }
+      c
     end
   end
 
-  def test_a_smaller_spacing_reuses_more_after_an_edit
-    each_storage do |storage|
-      caches = [{}, {spacing: 2048}].map { |options| cache(storage: storage, **options) }
-      ids = Array.new(23_613, 1)
-      edited = ids.dup.tap { |a| a[22_625] = 2 }
-      far = ids.dup.tap { |a| a[3000] = 2 }
-      caches.each { |c| assert_equal 0, warm(c, ids) }
-      assert_equal [16_384, 22_528], caches.map { |c| warm(c, edited) }
-      # Far from the end, the distance between checkpoints has grown.
-      assert_equal [0, 0], caches.map { |c| warm(c, far) }
-      caches.first
-    ensure
-      caches&.last&.close
+  # As the engines do, which leave with throw at the end of a response.
+  def reply(c, target, ids, tokens)
+    c.define_singleton_method(:decode) { |*, &_| target.prefill([ids.last] + [7]*tokens) {}; throw :stop }
+    catch(:stop) { c.generate(ids, 100, sampling: nil, seed: 1, reuse: true) }
+    c.singleton_class.remove_method(:decode)
+  end
+
+  # After a response, without a request that waits for it.
+  def test_the_end_of_a_response_gets_its_checkpoint_after_it
+    [Target, DeferringTarget].each do |type|
+      c = cache(target = type.new, storage: :ram)
+      reply(c, target, [1]*100, 20)
+      assert_equal [99], checkpoints(c)
+      write_back(c)
+      assert_equal [99, 120], checkpoints(c)
+      verify(c)
+      assert_equal 120, warm(c, target.tokens + [8, 9])
+      # Another message in place of the last one, and another response.
+      assert_equal 120, warm(c, target.tokens.first(120) + [5, 5, 5])
+      assert_equal 99, warm(c, [1]*100 + [3])
+      c.close
     end
-    [0, -512, 1000].each { |n| assert_raises(ArgumentError) { cache(spacing: n) } }
+  end
+
+  # When a request is interrupted before its end, there is none.
+  def test_no_checkpoint_where_a_prompt_was_cancelled
+    c = cache(target = Target.new, storage: :ram)
+    c.define_singleton_method(:prefill_segment) { |ids, pos, *| target.prefill(ids[pos, 512]) {}; raise Citri::Cancelled }
+    assert_raises(Citri::Cancelled) { c.generate([1]*3000, 0, sampling: nil, seed: 1, reuse: true) }
+    write_back(c)
+    assert_empty checkpoints(c)
+    c.singleton_class.remove_method(:prefill_segment)
+    assert_equal 512, warm(c, [1]*3000)
+  ensure
+    c&.close
+  end
+
+  # Of a conversation with a budget for few checkpoints, those that stay are
+  # further apart the older they are.
+  def test_the_checkpoint_worth_the_least_goes
+    each_storage do |storage|
+      c = cache(target = heavy_target, storage: storage)
+      c.instance_variable_set(:@budget, 1_250_000) # 12 checkpoints
+      200.times { |i| warm(c, target.tokens + [1]*101) }
+      kept = checkpoints(c).sort.reverse
+      assert_equal 12, kept.size
+      ages = kept.map { |n| (target.position-n)/101.0 }.map(&:round)
+      assert_equal [0, 1, 2], ages.first(3)
+      gaps = ages.each_cons(2).map { |a, b| b-a }
+      assert_operator gaps.last(3).min, :>, gaps.first(3).max
+      assert_operator ages.last, :>, 60
+      # The one after a long input, which would have to be read again without
+      # it, outlasts others.
+      warm(c, target.tokens + [2]*50_000)
+      after = target.position
+      100.times { warm(c, target.tokens + [1]*101) }
+      assert_includes checkpoints(c), after
+      c
+    end
+  end
+
+  # A target with checkpoints of 100,000 bytes and little K/V.
+  def heavy_target
+    Target.new.tap do |target|
+      def target.state_bytes = 100_000
+      def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(100_000, '.')],@tokens.last]
+      def target.kv_bytes(n) = n/1000*8
+      def target.transfer_kv(n,kv,stored_tokens=nil,from:0)
+        stored_tokens ? @rows[from,n-from] = Marshal.load(@kept[kv.first.unpack1('Q')]) : kv << [keep(Marshal.dump(@rows[from...n]))].pack('Q')
+      end
+      def target.keep(rows) = (@kept ||= []).push(rows).size-1
+    end
+  end
+
+  # What an edited message leaves behind is worth little, a conversation that
+  # nothing else has the beginning of a lot.
+  def test_a_conversation_outlasts_abandoned_branches
+    each_storage do |storage|
+      c = cache(target = heavy_target, storage: storage)
+      c.instance_variable_set(:@budget, 1_250_000)
+      warm(c, other = [5]*60_000)
+      warm(c, ids = [1]*30_000)
+      40.times { |i| warm(c, ids += [1]*100 + [i]); warm(c, ids[0..-2] + [100+i]*50) }
+      assert_equal 59_999, warm(c, other)
+      c
+    end
   end
 
   def test_append_keeps_the_normal_end_of_prompt_checkpoint
@@ -766,10 +817,18 @@ class PromptCacheTest < Minitest::Test
   def test_short_prompt_and_early_edit
     each_storage do |storage|
       c = cache(storage: storage)
-      ids = Array.new(12_002, 1)
+      # Shorter than what gets a checkpoint before its end.
+      ids = Array.new(8192, 1)
       warm(c, ids)
       ids[-20] = 2
-      assert_equal 8192, warm(c, ids)
+      assert_equal 0, warm(c, ids)
+      ids = Array.new(8193, 3)
+      warm(c, ids)
+      ids[-20] = 2
+      assert_equal 7680, warm(c, ids)
+      # That is dropped with the next input.
+      assert_equal 8192, warm(c, ids + [4]*100)
+      refute_includes checkpoints(c), 7680
       long = Array.new(20_748, 1)
       warm(c, long)
       long[100] = 2
@@ -781,7 +840,6 @@ class PromptCacheTest < Minitest::Test
 
   def test_a_new_conversation_goes_on_from_the_system_message
     each_storage do |storage|
-      # Short, long, and past the last multiple of SPACING.
       [20, 3000, 11_000, 17_000].each do |size|
         c = cache(storage: storage)
         stops = []
@@ -837,16 +895,18 @@ class PromptCacheTest < Minitest::Test
       positions = -> { c.instance_variable_get(:@checkpoints).keys.sort }
       ask = ->(ids, system_end) { c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: system_end); verify(c); c.cached_tokens }
       long = [1]*7000 + [2]*53_000
+      grow = -> { 5.times { |i| ask.(long[0...-1] + [3]*(i+1), 7000) } }
       # As if from a saved session: the mark comes with the next request.
       ask.(long.first(7001), nil)
       assert_equal 7000, ask.(long, 7000)
+      grow.()
       assert_operator positions.call.size, :>, 5
       4.downto(1) do |count|
         c.instance_variable_set(:@budget, count*1_000_000 + 500_000)
         c.send(:evict_for, 0)
         assert_equal count, positions.call.size
         assert_equal count > 1, positions.call.include?(7000)
-        assert_includes positions.call, 59_999
+        assert_includes positions.call, long.size-1+4
       end
       c.instance_variable_set(:@budget, 4_500_000)
       assert_equal 0, ask.([1]*7000 + [3]*100, 7000)
@@ -1076,8 +1136,9 @@ class PromptCacheTest < Minitest::Test
       assert_equal 0, ask_text(c, 'be ' + first)
       # In the middle of a long text, from its checkpoints.
       long = system + 'a b ' * 12_000
+      ask_text(c, long.byteslice(0, system.bytesize + 39_002), system_end: 2000)
       ask_text(c, long, system_end: 2000)
-      assert_equal 40_960-16, ask_text(c, long.byteslice(0, system.bytesize + 40_000) + 'something else', system_end: 2000)
+      assert_equal 2000+39_002-1-16, ask_text(c, long.byteslice(0, system.bytesize + 40_000) + 'something else', system_end: 2000)
       c
     end
   end
@@ -1161,6 +1222,7 @@ class PromptCacheTest < Minitest::Test
         ids = (1..20_000).to_a
         a = SessionCache.new(Target.new, storage: storage)
         a.fingerprint = 'model 1'
+        warm(a, ids.first(8193))
         warm(a, ids)
         path = File.join(dir, "chat-#{storage}")
         tokens, bytes = a.save_session(path)
