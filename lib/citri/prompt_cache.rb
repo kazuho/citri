@@ -360,6 +360,7 @@ module Citri
       @saved = false
       @prompt_end = boundary
       @cached_tokens = live_position
+      observe(:resume, @cached_tokens, system_end) if @cached_tokens.positive?
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
       begin_prompt
@@ -392,15 +393,32 @@ module Citri
       end
       if limit.zero?
         timings&.finish_prompt
-        return
+      else
+        decode(ids, boundary, limit, sampling, seed, timings, **on, &emit)
       end
-      decode(ids, boundary, limit, sampling, seed, timings, **on, &emit)
-    rescue Cancelled, Lost
+      observe_end
+    rescue Lost
+      raise
+    rescue Cancelled
+      observe_end
       raise
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
       release_graph
       raise
+    end
+
+    # Tells observers of a state that requests can go on from. Its name is the
+    # digest of the tokens up to it, so that the same beginning has the same one.
+    def observe(event, position, system_end = @system_end)
+      return unless @timings&.on_cache
+      digest = Digest::SHA256.hexdigest(live_tokens.first(position).pack('l<*'))
+      @timings.on_cache.call(event, checkpoint: digest, tokens: position, system: position == system_end)
+    end
+
+    # The conversation can go on from its end too, with or without a checkpoint.
+    def observe_end
+      observe(:checkpoint, live_position) if @target && live_position.positive? && !@checkpoints.key?(live_position)
     end
 
     # What belongs to the request beside its conversation.
@@ -964,6 +982,7 @@ module Citri
       @checkpoints[position] = snapshot(defer: true)
       @checkpoints[position].system = true if position == @system_end
       describe(@checkpoints[position], position)
+      observe(:checkpoint, position)
     end
 
     # The last tokens before a checkpoint can be others when the text goes on in

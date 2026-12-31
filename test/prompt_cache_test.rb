@@ -855,6 +855,42 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # Which request each one goes on from, by what observers see.
+  def test_observers_can_follow_conversations
+    c = cache
+    c.define_singleton_method(:decode) do |ids, _, _, _, _, timings, &emit|
+      @target.prefill([ids.last]) {}
+      timings.finish_prompt
+      [7, 8].each { |id| emit.call(id); @target.prefill([id]) {} }
+    end
+    left = {}
+    ask = lambda do |name, ids, system_end: 100, &emit|
+      timings, resumed = Citri::OpenAI::Timings.new, nil
+      timings.on_cache = lambda do |event, checkpoint:, tokens:, system:|
+        assert_equal Digest::SHA256.hexdigest((ids+[7, 8]).first(tokens).pack('l<*')), checkpoint
+        event == :resume ? resumed = [left.fetch(checkpoint), tokens, system] : left[checkpoint] ||= name
+      end
+      c.generate(ids, 2, sampling: nil, seed: 1, reuse: true, system_end: system_end, timings: timings, &(emit || proc {}))
+      resumed
+    end
+    system = [1]*100
+    first = system+[2]*50
+    assert_nil ask.(:first, first)
+    # The first reply dropped, from the prompt's end; the next turn, from the
+    # reply's; that again; and another conversation.
+    edited = first+[4]*50
+    assert_equal [:first, 149, false], ask.(:edited, edited)
+    assert_equal [:edited, 202, false], ask.(:second, edited+[7, 8]+[3]*50)
+    assert_equal [:second, 251, false], ask.(:again, edited+[7, 8]+[3]*50)
+    assert_equal [:first, 100, true], ask.(:other, system+[5]*50)
+    # A request that is cancelled leaves its end too.
+    cancelled = system+[6]*50
+    assert_raises(Citri::Cancelled) { ask.(:cancelled, cancelled) { raise Citri::Cancelled } }
+    assert_equal [:cancelled, 150, false], ask.(:next, cancelled+[3]*50)
+  ensure
+    c&.close
+  end
+
   # A tokenizer of words, whose tokens are their digests, and each number's
   # digits in groups of three: what follows can change the last tokens.
   def words(text) = text.scan(/\d{1,3}|[a-z]+| |[^\da-z ]/)

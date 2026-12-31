@@ -25,7 +25,7 @@ citri --engine MuseGlimmer15/RX7900XTX --listen
 - `citri --engine NAME --help` adds the engine's options to the launcher's.
 - `-I DIR` adds a directory to the load path, such as an engine checkout's `lib`.
 
-`Citri::OpenAI#observe` registers a block that the server calls with each completion's events (its start, prompt progress and output pieces, and its finish with usage and timings), for metrics or a monitor kept outside the core. To add such Rack middleware, start the server from a `config.ru` instead of `citri --listen`:
+`Citri::OpenAI#observe` registers a block that the server calls with each completion's events (its start, prompt progress and output pieces, the cached states it goes on from and leaves, and its finish with usage and timings), for metrics or a monitor kept outside the core. To add such Rack middleware, start the server from a `config.ru` instead of `citri --listen`:
 
 ```ruby
 require 'citri/launcher'

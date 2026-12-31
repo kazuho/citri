@@ -45,6 +45,8 @@ module Citri
       attr_reader :predicted_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
+      # Called by the prompt cache with :resume or :checkpoint and its fields.
+      attr_accessor :on_cache
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
@@ -157,6 +159,13 @@ module Citri
     #   :progress processed:, total: while the prompt fills; field: (:content,
     #             :reasoning_content or :tool_calls), predicted_n: and
     #             predicted_ms: (as in timings) for each piece of output
+    #   :resume   checkpoint:, tokens:, system: if the prompt cache has the
+    #             prompt's beginning: the state that the request goes on from
+    #   :checkpoint  the same fields, for each state that the request leaves in
+    #             the cache for others to go on from. checkpoint: is a digest of
+    #             the tokens up to it, tokens: their number, and system: whether
+    #             they are the system message, which conversations can share. So
+    #             a request follows the one that left what it resumes
     #   :finish   finish: (the finish reason, 'error' or 'disconnect'), usage:
     #             (nil unless it finished), timings: (Timings#to_h, nil if it
     #             failed before the prompt), error: (the exception's class name)
@@ -323,6 +332,7 @@ module Citri
               progress_report&.call(fields)
               notify(:progress, id: id, processed: fields[:processed], total: fields[:total])
             end
+            timings.on_cache = ->(event, **fields) { notify(event, id: id, **fields) }
             observed = emit
             emit = lambda do |field, value|
               notify(:progress, id: id, field: field, **timings.decode_progress)

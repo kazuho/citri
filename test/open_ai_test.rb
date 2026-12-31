@@ -398,6 +398,20 @@ class OpenAITest < Minitest::Test
                     1000.0 * (n - 1) / ms, 0.01
   end
 
+  def test_observers_see_what_the_prompt_cache_reports
+    engine = Engine.new(pieces: %w[a])
+    engine.define_singleton_method(:complete) do |prepared, request, limit, timings, &emit|
+      timings.on_cache&.call(:resume, checkpoint: 'ab', tokens: 2, system: true)
+      super(prepared, request, limit, timings, &emit)
+    end
+    quiet { post(engine, '/v1/completions', {'prompt' => 'abcd'}) }
+    events = []
+    engine.observe { |event, fields| events << [event, fields] }
+    quiet { post(engine, '/v1/completions', {'prompt' => 'abcd'}) }
+    id = events.first.last[:id]
+    assert_includes events, [:resume, {id: id, checkpoint: 'ab', tokens: 2, system: true}]
+  end
+
   def test_observers_see_streamed_progress_and_failures
     engine = Engine.new(pieces: %w[a b])
     events = []
