@@ -139,12 +139,14 @@ module Citri
   # is indexed by position, cut at its checkpoints at least. Conversations with the same
   # beginning share both, whoever sent them.
   #
-  # When the budget is used up, checkpoints go by a virtual clock, which ticks
-  # when another conversation than the last one is used. A conversation's end is
-  # worth the time it was last used, the end of its system message one less, its
-  # next most important checkpoint two less, and so on; a shared checkpoint is worth the most that any
-  # conversation gives it. The one worth the least goes first, so that a
-  # conversation thins out as others are used, and goes with its end.
+  # Conversations are typically taken back or forked at a message boundary. So
+  # checkpoints are taken where the system message, each request and each
+  # response end, and shortly before the end of a long input (what a request
+  # adds), for another question about the same document. All stay while the
+  # budget has room. Then the one worth the least goes, by the tokens to prefill
+  # again without it for each request or response since: those after it in its
+  # conversation, and those in others since that was last used. What is left of
+  # a conversation lies further apart the older it is. See least_worth.
   #
   # The device's token history describes the K/V actually written there,
   # including any accepted draft tokens.
@@ -195,39 +197,38 @@ module Citri
   # engine prefills the next segment or decodes, so neither may write that
   # staging, and joins the thread before the next snapshot, restore, park,
   # resume or release. Otherwise, and for parking, the cache calls snapshot.
-  # write_back needs it too, and may kill the thread, for which it is best that
-  # the callable copies in pieces, without holding Ruby's lock.
+  # Saving a conversation ahead of time needs it too.
   class PromptCache
     Cancelled = Citri::Cancelled
-    SPACING = 8192
+    SPACING = 8192 # of the cuts in the K/V
+    LONG_INPUT = 8192 # tokens from which an input gets a checkpoint before its end
     # checkpoints: blocks by position, the last one at the end of tokens.
     # pieces: [from, to, block], from 0 to the end of tokens.
-    # used: when the virtual clock says it was used. paused: whether a request
-    # that waits for the GPU goes on from its end.
-    Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :paused)
+    # used: what the clock, which counts inputs and outputs, was when it was
+    # used. ends: the positions where its inputs and outputs ended. paused:
+    # whether a request that waits for the GPU goes on from its end.
+    Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :ends, :paused)
     # A conversation in a slot that is not in use. saved: whether it is a
     # session as it is. turn: that of the request that it belongs to.
-    Resident = Struct.new(:checkpoints, :pieces, :used, :saved, :prompt_end, :turn)
+    Resident = Struct.new(:checkpoints, :pieces, :used, :ends, :saved, :prompt_end, :turn)
     # A request, which waits for the GPU between its turns, its conversation in
     # a slot or a session. ids, text and offset: as generate gets them.
     Turn = Struct.new(:waiting, :slot, :session, :ids, :text, :offset)
     attr_reader :cached_tokens
 
     # sessions: has no effect (deprecated, as is @session_limit, which engines
-    # for citri 0.1 pass to park). spacing: the least distance between
-    # checkpoints, a multiple of the 512 tokens of a prefill batch.
+    # for citri 0.1 pass to park). spacing: has no effect either (deprecated:
+    # checkpoints are where inputs and outputs end).
     def initialize(capacity, sessions: nil, ram_mib: 1024, storage: :ram, spacing: SPACING)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
-      raise ArgumentError, 'cache-spacing must be a positive multiple of 512' unless spacing.positive? && (spacing % 512).zero?
-      @spacing = spacing
       @file_backed = storage == :file
       @budget = ram_mib*1024**2
       @blocks = Blocks.new(@file_backed)
       @session_limit = 0
       @gpu = GPULock.new
       @sessions = []
-      @clock = @used = 0 # now, and when the live conversation came
-      @writer = @written = nil # write_back's thread, and the block whose snapshot it left pending
+      @clock = @used = 0 # now, and when the live conversation was used
+      @ends = []
       @checkpoints, @pieces = {}, []
       @prompt_end = 0
       @slot, @residents = 0, {} # the live conversation's, and the others by slot
@@ -249,26 +250,12 @@ module Citri
     # tokens and bytes read.
     def restore_session(path) = @gpu.synchronize { read_session(path) }
 
-    # Saves the conversation that would leave its slot next, so that the request
-    # that needs the slot does not wait for that. For after a response: it runs
-    # on a thread, only while no request uses the GPU, only if all slots are
-    # taken, and only where the budget has room without giving up anything. A
-    # request that comes waits for the piece being saved at most, and one that
-    # goes on with this conversation has the rest abandoned.
-    def write_back
-      return if @writer&.alive?
-      @writer = Thread.new do
-        @gpu.if_idle { save_next_to_leave }
-      rescue StandardError => e
-        warn "citri: saving an idle conversation failed: #{e.full_message}"
-      end
-    end
-
     def close
-      @writer&.join
-      release_graph
-      discard(@sessions.last) until @sessions.empty?
-      @blocks.close
+      @gpu.synchronize do
+        release_graph
+        discard(@sessions.last) until @sessions.empty?
+        @blocks.close
+      end
     end
 
     # The tokens that text, a prompt, is known to begin with, from the
@@ -293,7 +280,7 @@ module Citri
     # key: has no effect (deprecated): the cache goes by the prompt alone.
     def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, text: nil, offset: nil, key: nil, timings: nil, &emit)
       turn = Turn.new(false, nil, nil, ids, text, offset)
-      @gpu.synchronize(turn) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
+      @gpu.synchronize(turn, after: method(:after_response)) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
     end
 
     # The device state went while the request waited for the GPU.
@@ -328,11 +315,11 @@ module Citri
         self.checkpoints = {}
         trim_pieces(0)
         @used = @clock += 1
+        @ends = (saved['checkpoints'].map(&:first) | [tokens.size]).sort
         @target.transfer_kv(tokens.size, io, tokens.size, **on)
         live_tokens.replace(tokens)
         rewind(tokens.size, saved['live'])
-        # The table as it was saved, which thinning already shaped; the oldest
-        # go first if this cache's budget is smaller.
+        # The oldest go first if this cache's budget is smaller.
         points = saved['checkpoints']
         points.shift until points.empty? || points.size*state_bytes <= @budget
         evict_for(points.size*state_bytes)
@@ -349,12 +336,13 @@ module Citri
       @bound, @timings, @request = [sampling, boundary], timings, turn
       bind(*@bound, **on) if on.empty? || !@target
       position = select_session(ids,boundary,reuse)
-      abandon_write_back
       unless position == live_position
         restore(position)
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
       trim_pieces(position)
+      @ends = @ends.select { |n| n <= position && n < boundary } << boundary
+      @used = @clock += 1
       bind(*@bound, **on) unless on.empty?
       @turn = nil
       @saved = false
@@ -364,26 +352,16 @@ module Citri
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
       begin_prompt
-      # Plan which checkpoint positions survive thinning at the boundary, so
-      # snapshot() (a ~140 MiB state copy) only runs for those. The final
-      # checkpoint table is exactly the one thinning would have left; only a
-      # request cancelled mid-prefill sees a sparser table than before.
       @checkpoint_boundary = boundary
       @checkpoint_start = live_position
       @system_end = (system_end if reuse && system_end&.between?(1, boundary-1) && state_bytes <= @budget)
       # It may be there already, from a saved session or a request without one.
       @checkpoints[@system_end]&.system = true
-      # A changed final question can otherwise miss up to @spacing tokens.
-      # Split only at an existing 512-token batch boundary, or
-      # reuse a matching checkpoint left by an earlier suffix edit.
-      @question_edge = nil
-      if reuse && boundary >= 16_384
-        # Batches start anew at the last stop before it.
-        last = [((boundary - 1) / @spacing) * @spacing, @system_end || 0].max
-        edge = last + ((boundary - 128 - last) / 512) * 512
-        previous = [@checkpoint_start, last].max
-        @question_edge = edge if edge >= previous && (edge - previous) % 512 == 0
-      end
+      # Another question at the end of the same document can go on from here.
+      # Batches start anew at the last stop before it, so that it splits none.
+      from = [@system_end || 0, live_position].max
+      room = boundary-128-from
+      @question_edge = (from+room/512*512 if reuse && boundary-live_position >= LONG_INPUT && room >= 512)
       @checkpoint_plan = nil
       while live_position < boundary
         pos = live_position
@@ -398,6 +376,8 @@ module Citri
       end
       observe_end
     rescue Lost
+      # Another conversation may be the live one.
+      lost = true
       raise
     rescue Cancelled
       observe_end
@@ -406,6 +386,12 @@ module Citri
       # A failed dispatch may already have changed part of the device state.
       release_graph
       raise
+    ensure
+      # Engines also leave with throw.
+      if !lost && boundary && @target && live_position > boundary
+        @ends << live_position
+        @used = @clock += 1
+      end
     end
 
     # Tells observers of a state that requests can go on from. Its name is the
@@ -495,9 +481,9 @@ module Citri
     # Makes the conversation in a slot the live one.
     def use(slot)
       return if slot == @slot
-      @residents[@slot] = Resident.new(@checkpoints, @pieces, @used, @saved, @prompt_end, @turn)
+      @residents[@slot] = Resident.new(@checkpoints, @pieces, @used, @ends, @saved, @prompt_end, @turn)
       @slot = slot
-      @checkpoints, @pieces, @used, @saved, @prompt_end, @turn = *(@residents.delete(slot) || Resident.new({}, [], 0, false, 0, nil))
+      @checkpoints, @pieces, @used, @ends, @saved, @prompt_end, @turn = *(@residents.delete(slot) || Resident.new({}, [], 0, [], false, 0, nil))
     end
 
     # The slots without a request that waits, the live one first.
@@ -546,7 +532,7 @@ module Citri
 
     def join_pending_snapshot
       @pending_snapshot&.join
-      @pending_snapshot = @written = nil
+      @pending_snapshot = nil
     end
 
     # Replacing the table releases the checkpoints that leave it.
@@ -615,7 +601,6 @@ module Citri
     # live one, and returns the position to continue from. copy: whether the
     # beginning of a conversation in a slot may be copied to another one.
     def select_session(ids, boundary, reuse, copy: true)
-      last = @slot
       best = nil # a slot or a session
       position = 0
       spare = spare_slots
@@ -641,10 +626,7 @@ module Citri
         # From the last prompt's end on, the same conversation goes on, with
         # another reply or without the reasoning of the last one. Otherwise its
         # continuation is still to be expected.
-        if !@turn&.waiting && !@saved && (position == live_tokens.size || position >= @prompt_end)
-          @used = @clock += 1 unless best == last
-          return position
-        end
+        return position if !@turn&.waiting && !@saved && (position == live_tokens.size || position >= @prompt_end)
         free = copy && !@saved && resident_sessions > 1 ? spare_slot : @slot
         best = nil
         unless free == @slot
@@ -654,12 +636,8 @@ module Citri
         end
       else
         use(spare_slot)
-        if best.nil? && !@saved && (live_tokens.empty? || @prompt_end.zero?)
-          @used = @clock += 1 unless @slot == last
-          return position
-        end
+        return position if best.nil? && !@saved && (live_tokens.empty? || @prompt_end.zero?)
       end
-      @clock += 1
       needed = [(best ? best.checkpoints : @checkpoints)[position]]
       whole = best && position == best.tokens.size && !best.paused
       needed << best.checkpoints[best.tokens.size] if best
@@ -684,7 +662,7 @@ module Citri
         save_pieces(saved, position)
       end
       session = Session.new(live_tokens.first(position), @checkpoints.select { |n,_| n <= position },
-                            @pieces.select { |_,to,_| to <= position }, @used)
+                            @pieces.select { |_,to,_| to <= position }, @used, @ends.select { |n| n <= position })
       (session.pieces.map(&:last)+session.checkpoints.values).each { |block| @blocks.retain(block) }
       session
     end
@@ -714,7 +692,7 @@ module Citri
       (pieces.map(&:last)+checkpoints.values).each { |block| @blocks.retain(block) }
       self.checkpoints = {}
       trim_pieces(0)
-      @checkpoints, @pieces = checkpoints, pieces
+      @checkpoints, @pieces, @used, @ends = checkpoints, pieces, session.used, session.ends.select { |n| n <= position }
       restore(position)
     ensure
       # A session that ids leave before its end stays.
@@ -794,21 +772,36 @@ module Citri
       true
     end
 
-    # The checkpoint worth the least, except those needed.
+    # The checkpoint worth the least, except those needed: with the fewest
+    # tokens to prefill again without it, from the one before it, for each input
+    # or output since. A conversation goes with its end, which is therefore
+    # worth all that no other one has. The end of the system message comes just
+    # after that of the whole conversation, as others start from it. What the
+    # conversations that share a checkpoint give it adds up, as any of them may
+    # go back there. Between equals, that of the conversation used earlier goes.
     def least_worth(head, needed)
-      worth = {}.compare_by_identity
-      count = lambda do |checkpoints, tail, used|
-        system = checkpoints.keys.select { |position| checkpoints[position].system } - [tail]
-        last, *others = PromptCache.by_importance((checkpoints.keys | [tail]) - system)
-        [last, *system, *others].each_with_index do |position,i|
-          next unless (block = checkpoints[position])
-          # Between equals, the one of the conversation used earlier goes.
-          worth[block] = [worth[block], [used-i,used]].compact.max
+      worth = Hash.new { |h, block| h[block] = [0, 0] }.compare_by_identity
+      count = lambda do |checkpoints, tail, used, ends|
+        since = @clock-used
+        rate = ->(tokens) { since.zero? ? Float::MAX : tokens.fdiv(since) }
+        previous = shared = 0
+        checkpoints.sort.each do |position,block|
+          value = if position == tail
+                    # Others that go on from here keep what is before it.
+                    rate.(tail-(block.refs > 1 ? previous : shared))
+                  elsif block.system then rate.(tail)*0.999
+                  else (position-previous).fdiv([since+ends.count { |n| n > position }, 1].max)
+                  end
+          sum, last = worth[block]
+          worth[block] = [sum+value, [last,used].max]
+          previous = position
+          shared = position if block.refs > 1
         end
       end
-      @sessions.each { |session| count.call(session.checkpoints, session.tokens.size, session.used) }
-      @residents.each { |slot, resident| count.call(resident.checkpoints, tokens_in(slot).size, resident.used) }
-      count.call(@checkpoints, head, @used) if head
+      @sessions.each { |session| count.call(session.checkpoints, session.tokens.size, session.used, session.ends) }
+      @residents.each { |slot, resident| count.call(resident.checkpoints, tokens_in(slot).size, resident.used, resident.ends) }
+      # As a session, it has been counted.
+      count.call(@checkpoints, head, @used, @ends) if head && !@saved
       needed += @sessions.select(&:paused).map { |session| session.checkpoints[session.tokens.size] }
       worth.reject { |block,_| needed.include?(block) }.min_by(&:last)&.first
     end
@@ -836,18 +829,39 @@ module Citri
       end
     end
 
-    # For write_back: what park would save of the conversation in the slot that
-    # it would be called for.
+    # Runs after each request, while its response is sent, on a thread that has
+    # the GPU: takes the checkpoint at the end of the response, and then, until
+    # a request waits, saves the K/V of the conversation that would leave its
+    # slot next, so that the request that needs the slot does not wait for that.
+    def after_response
+      checkpoint_end
+      # Both use the staging.
+      until @pending_snapshot.nil? || @pending_snapshot.join(0.002)
+        break if @gpu.wanted?
+      end
+      # Requests that go on later wait too, and may have all the slots.
+      save_next_to_leave unless @gpu.wanted?
+    rescue StandardError => e
+      # As after a request that failed.
+      release_graph
+      warn "citri: saving a conversation failed: #{e.full_message}"
+    end
+
+    # The checkpoint where the live conversation's last response ended.
+    def checkpoint_end
+      return unless @target
+      n = live_position
+      take_checkpoint(n) if n.positive? && n == @ends.last && !@checkpoints.key?(n)
+    end
+
+    # Only if all slots are taken, and only what the budget has room for
+    # without giving up anything.
     def save_next_to_leave
       return unless @target && defers?
       last, slot = @slot, spare_slot
       return if tokens_in(slot).empty?
       use(slot)
       save_ahead unless @saved
-    rescue StandardError
-      # As after a request that failed.
-      release_graph
-      raise
     ensure
       use(last) if last && @target
     end
@@ -855,26 +869,11 @@ module Citri
     def save_ahead
       size = live_tokens.size
       trim_pieces(size)
-      bytes = @target.kv_bytes(size)-@target.kv_bytes(saved_kv)
-      bytes += state_bytes unless @checkpoints[size]
-      return if @blocks.bytes+bytes > @budget
+      return if @blocks.bytes+@target.kv_bytes(size)-@target.kv_bytes(saved_kv) > @budget
       drop_short_piece(size)
-      until saved_kv == size
-        return if @gpu.wanted?
+      until saved_kv == size || @gpu.wanted?
         save_pieces(saved_kv, [(saved_kv/SPACING+1)*SPACING, size].min)
       end
-      return if @gpu.wanted? || @checkpoints[size]
-      @written = @checkpoints[size] = snapshot(defer: true)
-    end
-
-    # The live conversation goes on, so that it needs no checkpoint where it
-    # was. One that is complete goes as any other does.
-    def abandon_write_back
-      position = @checkpoints.key(@written) if @written && @pending_snapshot.alive?
-      return unless position
-      @pending_snapshot.kill
-      join_pending_snapshot
-      @blocks.release(@checkpoints.delete(position))
     end
 
     # Keeps the conversation on the device as a session, if the budget allows.
@@ -898,91 +897,37 @@ module Citri
       # A session that this one continues has nothing more to offer.
       @sessions.select { |old| old.tokens.size <= tokens.size && old.tokens == tokens.first(old.tokens.size) }
                .each { |old| discard(old) unless old.paused || needed.any? { |block| old.checkpoints.value?(block) } }
-      session = Session.new(tokens.dup, @checkpoints.dup, @pieces.dup, @used)
+      session = Session.new(tokens.dup, @checkpoints.dup, @pieces.dup, @used, @ends.dup)
       (session.pieces.map(&:last)+session.checkpoints.values).each { |block| @blocks.retain(block) }
       @sessions << session
       session
     end
 
-    # The gap between neighboring checkpoints may grow with their distance from
-    # the tail: at most max(spacing, GROWTH*(tail-newer)), with position 0 as an
-    # implicit checkpoint. Allowances only grow as the tail advances, so a
-    # dropped position is never needed again, and rewinding d tokens re-prefills
-    # at most max(spacing, GROWTH*d) tokens.
-    GROWTH = 0.5
-    def self.thin_checkpoints(positions, tail, spacing = SPACING)
-      kept = [tail]
-      older = positions.select { |n| n < tail }.sort.reverse
-      older.each_with_index do |n,i|
-        kept << n if kept.last - (older[i+1] || 0) > [spacing, GROWTH*(tail-kept.last)].max
-      end
-      kept.drop(1)
-    end
+    # Where the prefill from pos stops next, for a checkpoint.
+    def next_stop(pos) = [@checkpoint_boundary, @system_end, @question_edge].select { |n| n && n > pos }.min
 
-    # The positions, the most important first: the end (the last), then in the
-    # reverse of the order in which they would go if the allowance above
-    # (GROWTH) shrank the table further.
-    def self.by_importance(positions)
-      left = positions.sort
-      tail = left.last
-      dropped = []
-      while left.size > 1
-        i = (0...left.size-1).min_by do |k|
-          newer = left[k+1]
-          newer == tail ? Float::INFINITY : (newer-(k.zero? ? 0 : left[k-1])).fdiv(tail-newer)
-        end
-        dropped << left.delete_at(i)
-      end
-      left + dropped.reverse
-    end
-
-    # Keep the planning pass and the actual prefill on the same schedule.
-    def next_stop(pos)
-      stop = [@checkpoint_boundary, (pos / @spacing + 1) * @spacing].min
-      [@system_end, @question_edge].each { |n| stop = n if n && pos < n && n < stop }
-      stop
-    end
-
-    # The checkpoints that stay once there is one at tail. That of the system
-    # message always does, and is not counted among the others.
-    def surviving(positions, tail)
-      PromptCache.thin_checkpoints(positions - [@system_end], tail, @spacing) + (positions & [@system_end])
-    end
-
-    # Positions whose snapshot thinning at @checkpoint_boundary would keep,
-    # simulating the same thinning over every remaining segment stop.
+    # Every such position of the prompt. For engines, which can leave out of the
+    # state what only a checkpoint needs where there will be none.
     def checkpoint_plan
-      return @checkpoint_plan if @checkpoint_plan
-      kept = @checkpoints.keys
-      pos = @checkpoint_start
-      while pos < @checkpoint_boundary
-        stop = next_stop(pos)
-        kept = surviving(kept, stop) + [stop]
-        pos = stop
+      @checkpoint_plan ||= begin
+        stops = [@checkpoint_start]
+        stops << next_stop(stops.last) while stops.last < @checkpoint_boundary
+        stops.drop(1).to_h { |n| [n, true] }
       end
-      kept << @question_edge if @question_edge
-      @checkpoint_plan = kept.to_h { |n| [n, true] }
     end
 
     def checkpoint(position)
-      survivors = surviving(@checkpoints.keys, position)
-      survivors << @question_edge if @question_edge && position == @checkpoint_boundary
-      kept = @checkpoints.select { |n,_| survivors.include?(n) }
-      if @checkpoint_boundary && !checkpoint_plan[position]
-        self.checkpoints = kept
-        return
-      end
-      bytes = state_bytes
-      if bytes > @budget
-        self.checkpoints = kept
-        return
-      end
-      self.checkpoints = kept
-      return unless evict_for(bytes, head: position)
-      @checkpoints[position] = snapshot(defer: true)
-      @checkpoints[position].system = true if position == @system_end
-      describe(@checkpoints[position], position)
+      return unless checkpoint_plan[position] && take_checkpoint(position)
+      block = @checkpoints[position]
+      block.system = true if position == @system_end
+      describe(block, position)
       observe(:checkpoint, position)
+    end
+
+    def take_checkpoint(position)
+      bytes = state_bytes
+      return if bytes > @budget || !evict_for(bytes, head: position)
+      @checkpoints[position] = snapshot(defer: true)
     end
 
     # The last tokens before a checkpoint can be others when the text goes on in

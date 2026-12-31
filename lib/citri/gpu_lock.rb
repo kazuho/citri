@@ -16,8 +16,10 @@ module Citri
       @holder = @following = nil
     end
 
-    # request: anything that following should tell the holder about it.
-    def synchronize(request = nil)
+    # request: anything that following should tell the holder about it. after:
+    # what else to do with the GPU, on a thread that has it from there on, so
+    # that the caller goes on meanwhile and nobody gets in between.
+    def synchronize(request = nil, after: nil)
       entry = Entry.new
       entry.request = request
       @lock.synchronize do
@@ -25,23 +27,18 @@ module Citri
         @entries << entry
         take(entry)
       end
+      held = true
       yield
     ensure
-      leave(entry)
-    end
-
-    # Runs the block if no request uses the GPU or waits for it.
-    def if_idle
-      entry = Entry.new
-      @lock.synchronize do
-        return unless @entries.empty?
-        entry.used = 0.0
-        @entries << entry
-        take(entry)
+      if held && after
+        Thread.new do
+          after.call
+        ensure
+          leave(entry)
+        end
+      else
+        leave(entry)
       end
-      yield
-    ensure
-      leave(entry)
     end
 
     def wanted? = @lock.synchronize { !@waiting.empty? }

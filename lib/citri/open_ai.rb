@@ -429,7 +429,6 @@ module Citri
           writer&.join
         ensure
           stream.close rescue nil
-          response_sent
         end
       end
       [200, {'content-type' => 'text/event-stream', 'cache-control' => 'no-cache'}, body]
@@ -447,14 +446,7 @@ module Citri
       message[:content] = nil if message[:tool_calls] && message[:content].empty?
       choice = chat ? {message: message} : {text: message[:content]}
       json = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
-      response_sent
       [200, {'content-type' => 'application/json'}, [json]]
-    end
-
-    # Time for what need not hold up a response.
-    def response_sent
-      cache = prompt_cache if respond_to?(:prompt_cache)
-      cache.write_back if cache.respond_to?(:write_back)
     end
   end
 end
