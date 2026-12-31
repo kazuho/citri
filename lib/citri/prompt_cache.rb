@@ -197,8 +197,7 @@ module Citri
   # engine prefills the next segment or decodes, so neither may write that
   # staging, and joins the thread before the next snapshot, restore, park,
   # resume or release. Otherwise, and for parking, the cache calls snapshot.
-  # write_back needs it too, and may kill the thread, for which it is best that
-  # the callable copies in pieces, without holding Ruby's lock.
+  # Saving a conversation ahead of time needs it too.
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = 8192 # of the cuts in the K/V
@@ -230,7 +229,6 @@ module Citri
       @sessions = []
       @clock = @used = 0 # now, and when the live conversation was used
       @ends = []
-      @writer = @written = nil # write_back's thread, and the block whose snapshot it left pending
       @checkpoints, @pieces = {}, []
       @prompt_end = 0
       @slot, @residents = 0, {} # the live conversation's, and the others by slot
@@ -252,29 +250,12 @@ module Citri
     # tokens and bytes read.
     def restore_session(path) = @gpu.synchronize { read_session(path) }
 
-    # For after a response: takes the checkpoint at its end, and saves the
-    # conversation that would leave its slot next, so that the request
-    # that needs the slot does not wait for that. It runs
-    # on a thread, only while no request uses the GPU. It saves only if all slots are
-    # taken, and only where the budget has room without giving up anything. A
-    # request that comes waits for the piece being saved at most, and one that
-    # goes on with this conversation has the rest abandoned.
-    def write_back
-      return if @writer&.alive?
-      @writer = Thread.new do
-        # Its copy goes on without the GPU, and saving would write its staging.
-        @gpu.if_idle { checkpoint_end; @pending_snapshot }&.join
-        @gpu.if_idle { save_next_to_leave }
-      rescue StandardError => e
-        warn "citri: saving an idle conversation failed: #{e.full_message}"
-      end
-    end
-
     def close
-      @writer&.join
-      release_graph
-      discard(@sessions.last) until @sessions.empty?
-      @blocks.close
+      @gpu.synchronize do
+        release_graph
+        discard(@sessions.last) until @sessions.empty?
+        @blocks.close
+      end
     end
 
     # The tokens that text, a prompt, is known to begin with, from the
@@ -299,7 +280,7 @@ module Citri
     # key: has no effect (deprecated): the cache goes by the prompt alone.
     def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, text: nil, offset: nil, key: nil, timings: nil, &emit)
       turn = Turn.new(false, nil, nil, ids, text, offset)
-      @gpu.synchronize(turn) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
+      @gpu.synchronize(turn, after: method(:after_response)) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
     end
 
     # The device state went while the request waited for the GPU.
@@ -355,14 +336,11 @@ module Citri
       @bound, @timings, @request = [sampling, boundary], timings, turn
       bind(*@bound, **on) if on.empty? || !@target
       position = select_session(ids,boundary,reuse)
-      abandon_write_back
       unless position == live_position
         restore(position)
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
       trim_pieces(position)
-      # The last response's, if there was no time for it yet.
-      checkpoint_end if reuse
       @ends = @ends.select { |n| n <= position && n < boundary } << boundary
       @used = @clock += 1
       bind(*@bound, **on) unless on.empty?
@@ -554,7 +532,7 @@ module Citri
 
     def join_pending_snapshot
       @pending_snapshot&.join
-      @pending_snapshot = @written = nil
+      @pending_snapshot = nil
     end
 
     # Replacing the table releases the checkpoints that leave it.
@@ -851,18 +829,39 @@ module Citri
       end
     end
 
-    # For write_back: what park would save of the conversation in the slot that
-    # it would be called for.
+    # Runs after each request, while its response is sent, on a thread that has
+    # the GPU: takes the checkpoint at the end of the response, and then, until
+    # a request waits, saves the K/V of the conversation that would leave its
+    # slot next, so that the request that needs the slot does not wait for that.
+    def after_response
+      checkpoint_end
+      # Both use the staging.
+      until @pending_snapshot.nil? || @pending_snapshot.join(0.002)
+        break if @gpu.wanted?
+      end
+      # Requests that go on later wait too, and may have all the slots.
+      save_next_to_leave unless @gpu.wanted?
+    rescue StandardError => e
+      # As after a request that failed.
+      release_graph
+      warn "citri: saving a conversation failed: #{e.full_message}"
+    end
+
+    # The checkpoint where the live conversation's last response ended.
+    def checkpoint_end
+      return unless @target
+      n = live_position
+      take_checkpoint(n) if n.positive? && n == @ends.last && !@checkpoints.key?(n)
+    end
+
+    # Only if all slots are taken, and only what the budget has room for
+    # without giving up anything.
     def save_next_to_leave
       return unless @target && defers?
       last, slot = @slot, spare_slot
       return if tokens_in(slot).empty?
       use(slot)
       save_ahead unless @saved
-    rescue StandardError
-      # As after a request that failed.
-      release_graph
-      raise
     ensure
       use(last) if last && @target
     end
@@ -870,26 +869,11 @@ module Citri
     def save_ahead
       size = live_tokens.size
       trim_pieces(size)
-      bytes = @target.kv_bytes(size)-@target.kv_bytes(saved_kv)
-      bytes += state_bytes unless @checkpoints[size]
-      return if @blocks.bytes+bytes > @budget
+      return if @blocks.bytes+@target.kv_bytes(size)-@target.kv_bytes(saved_kv) > @budget
       drop_short_piece(size)
-      until saved_kv == size
-        return if @gpu.wanted?
+      until saved_kv == size || @gpu.wanted?
         save_pieces(saved_kv, [(saved_kv/SPACING+1)*SPACING, size].min)
       end
-      return if @gpu.wanted? || @checkpoints[size]
-      @written = @checkpoints[size] = snapshot(defer: true)
-    end
-
-    # The live conversation goes on, so that it needs no checkpoint where it
-    # was. One that is complete goes as any other does.
-    def abandon_write_back
-      position = @checkpoints.key(@written) if @written && @pending_snapshot.alive?
-      return unless position
-      @pending_snapshot.kill
-      join_pending_snapshot
-      @blocks.release(@checkpoints.delete(position))
     end
 
     # Keeps the conversation on the device as a session, if the budget allows.
@@ -938,13 +922,6 @@ module Citri
       block.system = true if position == @system_end
       describe(block, position)
       observe(:checkpoint, position)
-    end
-
-    # The checkpoint where the live conversation's last response ended.
-    def checkpoint_end
-      return unless @target
-      n = live_position
-      take_checkpoint(n) if n.positive? && n == @ends.last && !@checkpoints.key?(n)
     end
 
     def take_checkpoint(position)

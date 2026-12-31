@@ -75,28 +75,6 @@ class OpenAITest < Minitest::Test
     private def clock = @now
   end
 
-  # What write_back saves must not hold up the response.
-  def test_the_cache_writes_back_after_the_response
-    [true, false].each do |stream|
-      log = []
-      engine = Engine.new(pieces: %w[a b])
-      cache = Object.new
-      cache.define_singleton_method(:write_back) { log << :write_back }
-      engine.define_singleton_method(:prompt_cache) { cache }
-      env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: stream), 'CONTENT_TYPE' => 'application/json')
-      _, _, body = engine.call(env)
-      if stream
-        assert_empty log
-        io = StringIO.new
-        io.define_singleton_method(:close) { log << :close; super() }
-        body.call(io)
-        assert_equal %i[close write_back], log
-      else
-        assert_equal [:write_back], log
-      end
-    end
-  end
-
   def test_excluded_time_counts_as_neither_prefill_nor_decode
     t = ManualTimings.new
     t.now = 0.0
@@ -214,15 +192,14 @@ class OpenAITest < Minitest::Test
     env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
                                     'CONTENT_TYPE' => 'application/json')
     _, _, body = engine.call(env)
-    finish, sent, closed = nil, 0, false
+    finish, closed = nil, false
     engine.observe { |event, fields| finish = fields[:finish] if event == :finish }
-    engine.define_singleton_method(:response_sent) { sent += 1 }
     socket = Object.new
     socket.define_singleton_method(:write) { |data| data.include?(text) ? raise(Errno::EPIPE) : data.bytesize }
     socket.define_singleton_method(:close) { closed = true }
     _, err = capture_io { assert_raises(Errno::EPIPE) { body.call(socket) } }
     refute_includes err, 'terminated with exception'
-    assert_equal [1, true], [sent, closed]
+    assert closed
     finish
   end
 

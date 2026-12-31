@@ -52,20 +52,21 @@ class LocksTest < Minitest::Test
     end
   end
 
-  def test_idle_work_runs_only_while_nobody_else_is_there
-    gpu, gate = Citri::GPULock.new, Queue.new
-    assert_equal :ran, gpu.if_idle { :ran }
-    holder = waiting { gpu.synchronize { gate.pop } }
-    assert_nil gpu.if_idle { flunk }
+  # The caller goes on, and a request that waits gets the GPU after that.
+  def test_what_comes_after_has_the_gpu_until_it_is_done
+    gpu, log, gate = Citri::GPULock.new, [], Queue.new
+    returned = gpu.synchronize(after: -> { gate.pop; log << gpu.wanted? }) { :returned }
+    assert_equal :returned, returned
+    request = waiting { gpu.synchronize { log << :request } }
+    assert_empty log
     gate << true
-    finish(holder)
-    request = nil
-    gpu.if_idle do
-      refute gpu.wanted?
-      request = waiting { gpu.synchronize { :ran } }
-      assert gpu.wanted?
-    end
-    assert_equal :ran, Timeout.timeout(5) { request.value }
+    finish(request)
+    assert_equal [true, :request], log
+    # Also after an error and after throw.
+    assert_raises(RuntimeError) { gpu.synchronize(after: -> { log << :error }) { raise 'x' } }
+    catch(:stop) { gpu.synchronize(after: -> { log << :throw }) { throw :stop } }
+    Timeout.timeout(5) { gpu.synchronize {} }
+    assert_equal %i[error throw], log.last(2)
   end
 
   def test_an_error_gives_the_gpu_back

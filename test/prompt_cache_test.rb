@@ -1,10 +1,22 @@
 require 'minitest/autorun'
+require 'timeout'
 require_relative '../lib/citri/prompt_cache'
 require_relative '../lib/citri/open_ai'
 
 class PromptCacheTest < Minitest::Test
+  # generate returns once what follows the response is done too.
+  module Settle
+    def generate(...)
+      super
+    ensure
+      @gpu.synchronize {}
+    end
+  end
+
   # The smallest engine: bind keeps one target; prefill writes its rows.
   class Cache < Citri::PromptCache
+    prepend Settle
+
     def initialize(target, capacity = 1 << 20, **options)
       super(capacity, **options)
       @fake = target
@@ -297,6 +309,7 @@ class PromptCacheTest < Minitest::Test
 
   # TurnCache for them.
   class SlotCache < Citri::PromptCache
+    prepend Settle
     attr_reader :resident_sessions, :switches
     def initialize(count, **options)
       super(1 << 20, **options)
@@ -693,8 +706,7 @@ class PromptCacheTest < Minitest::Test
         ids = target.tokens + [2, 3+i]
       end
       verify(c)
-      # The last response's end gets one when the next request comes.
-      assert_equal ends[0..-2], checkpoints(c).sort
+      assert_equal ends, checkpoints(c).sort
       # Back to the end of any of them.
       [90, 71, 40, 1].each { |i| assert_equal ends[i], warm(c, target.tokens.first(ends[i]) + [99, 99]) }
       c
@@ -708,13 +720,10 @@ class PromptCacheTest < Minitest::Test
     c.singleton_class.remove_method(:decode)
   end
 
-  # After a response, without a request that waits for it.
   def test_the_end_of_a_response_gets_its_checkpoint_after_it
     [Target, DeferringTarget].each do |type|
       c = cache(target = type.new, storage: :ram)
       reply(c, target, [1]*100, 20)
-      assert_equal [99], checkpoints(c)
-      write_back(c)
       assert_equal [99, 120], checkpoints(c)
       verify(c)
       assert_equal 120, warm(c, target.tokens + [8, 9])
@@ -730,7 +739,6 @@ class PromptCacheTest < Minitest::Test
     c = cache(target = Target.new, storage: :ram)
     c.define_singleton_method(:prefill_segment) { |ids, pos, *| target.prefill(ids[pos, 512]) {}; raise Citri::Cancelled }
     assert_raises(Citri::Cancelled) { c.generate([1]*3000, 0, sampling: nil, seed: 1, reuse: true) }
-    write_back(c)
     assert_empty checkpoints(c)
     c.singleton_class.remove_method(:prefill_segment)
     assert_equal 512, warm(c, [1]*3000)
@@ -1005,9 +1013,13 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def write_back(c)
-    c.write_back
-    c.instance_variable_get(:@writer).value
+  # What follows a response, the end of which is where the target is.
+  def respond(c)
+    c.instance_variable_get(:@gpu).synchronize do
+      ends, position = c.instance_variable_get(:@ends), c.send(:live_position)
+      ends << position unless ends.last == position
+      c.send(:after_response)
+    end
   end
 
   def checkpoints(c) = c.instance_variable_get(:@checkpoints).keys
@@ -1017,7 +1029,7 @@ class PromptCacheTest < Minitest::Test
     c = cache(target, storage: :ram)
     warm(c, a = [1]*20_000)
     target.prefill([2]*300) {}
-    write_back(c)
+    respond(c)
     verify(c)
     assert_equal [20_299, 20_299], [target.position, checkpoints(c).max]
     target.moved.then do |moved|
@@ -1031,33 +1043,42 @@ class PromptCacheTest < Minitest::Test
     c&.close
   end
 
-  def test_going_on_abandons_the_copy
-    target = DeferringTarget.new
-    c = cache(target, storage: :ram)
-    warm(c, [1, 2, 3])
-    c.send(:join_pending_snapshot)
-    target.prefill([3, 4]) {}
-    target.gate = Queue.new
-    write_back(c)
-    assert_equal [2, 4], checkpoints(c)
-    copy = c.instance_variable_get(:@pending_snapshot)
-    target.gate = nil
-    assert_equal 4, warm(c, [1, 2, 3, 4, 5, 6])
-    refute copy.alive?
-    refute_includes checkpoints(c), 4
-    assert_equal 0, warm(c, [9, 9])
-    assert_equal 5, warm(c, [1, 2, 3, 4, 5, 7])
+  # A request that comes while the checkpoint is copied does not wait for
+  # that, and nothing else is saved.
+  def test_a_request_goes_before_what_is_saved_ahead
+    c = Class.new(Citri::PromptCache) do # returns without waiting for what follows
+      private
+      def bind(*) = @target ||= DeferringTarget.new
+      def prefill_segment(ids, pos, stop, _) = @target.prefill(ids[pos...stop]) {}
+      def decode(ids, *) = @target.prefill([ids.last, 7, 7]) {}
+    end.new(1 << 20, storage: :ram)
+    gpu = c.instance_variable_get(:@gpu)
+    ask = ->(ids) { c.generate(ids, 1, sampling: nil, seed: 1, reuse: true) }
+    ask.([1]*100)
+    target = c.instance_variable_get(:@target)
+    # Nobody else comes: the K/V is saved.
+    Timeout.timeout(5) { sleep 0.001 until target.moved }
+    assert_equal [99, 102], gpu.synchronize { checkpoints(c) }
+    assert_equal 102, target.moved
+    # The copy of the prompt's end may finish, that of the response's end not.
+    target.gate = Queue.new << true
+    ask.([1]*200)
+    Timeout.timeout(5) { gpu.synchronize { assert c.instance_variable_get(:@pending_snapshot).alive? } }
+    assert_includes checkpoints(c), 202
+    assert_equal 102, target.moved
+    target.gate << true
+    gpu.synchronize { c.send(:join_pending_snapshot) }
+    verify(c)
   ensure
     c&.close
   end
 
-  # Only the write-back is abandoned, not the copy of a prompt's end.
   def test_going_on_keeps_other_copies
     target = DeferringTarget.new
     c = cache(target, storage: :ram)
     warm(c, [1]*3)
     target.prefill([2]*20_000) {}
-    write_back(c)
+    respond(c)
     target.gate = Queue.new
     c.generate(ids = [1]*2 + [2]*20_000 + [3]*3_000, 0, sampling: nil, seed: 1, reuse: true)
     copy = c.instance_variable_get(:@pending_snapshot)
@@ -1075,12 +1096,12 @@ class PromptCacheTest < Minitest::Test
   def test_what_is_not_saved_ahead
     c = cache(plain = Target.new, storage: :ram)
     warm(c, [1, 2, 3])
-    write_back(c)
+    respond(c)
     assert_nil plain.moved
     c.close
     c = cache(target = DeferringTarget.new, storage: :file)
     warm(c, [1, 2, 3])
-    write_back(c)
+    respond(c)
     assert_nil target.moved
     c.close
     # Without room, it gives up nothing for that.
@@ -1088,14 +1109,14 @@ class PromptCacheTest < Minitest::Test
     warm(c, [1, 2, 3])
     target.prefill([3, 4]) {}
     c.instance_variable_set(:@budget, 16+4*8+15)
-    write_back(c)
+    respond(c)
     assert_nil target.moved
-    assert_equal [2], checkpoints(c)
+    assert_equal [2, 4], checkpoints(c)
     # A request that waits stops it.
     c.instance_variable_set(:@budget, 1 << 20)
     gpu = c.instance_variable_get(:@gpu)
     def gpu.wanted? = true
-    write_back(c)
+    respond(c)
     assert_nil target.moved
     verify(c)
   ensure
@@ -1107,15 +1128,15 @@ class PromptCacheTest < Minitest::Test
     ask(c, a = [1]*600)
     slots = c.slots
     def slots.begin_snapshot(slot:) = snapshot(slot: slot).then { |saved| -> { saved } }
-    write_back(c)
+    respond(c)
     assert_equal 0, slots.moved
     ask(c, [2]*600)
-    write_back(c)
+    respond(c)
     assert_equal [slots.all[0].position, nil], slots.all.map(&:moved)
     assert_equal 1, c.instance_variable_get(:@slot)
     # It is saved once.
     moved = slots.moved
-    write_back(c)
+    respond(c)
     assert_equal moved, slots.moved
     ask(c, [3]*600)
     assert_equal moved, slots.moved
@@ -1137,7 +1158,7 @@ class PromptCacheTest < Minitest::Test
       ids.concat([random.rand(5)]*random.rand(1..2_000)) if ids.size < 40_000
       warm(c, ids)
       target.prefill([7]*random.rand(1..50)) {}
-      write_back(c) if random.rand < 0.8
+      respond(c) if random.rand < 0.8
       verify(c)
     end
     assert_operator target.copies, :>, 100
