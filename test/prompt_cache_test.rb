@@ -752,12 +752,15 @@ class PromptCacheTest < Minitest::Test
       gaps = ages.each_cons(2).map { |a, b| b-a }
       assert_operator gaps.last(3).min, :>, gaps.first(3).max
       assert_operator ages.last, :>, 60
-      # The one after a long input, which would have to be read again without
-      # it, outlasts others.
+      # The one shortly before the end of a long input, which would have to be
+      # read again without it, outlasts others, also that at its end.
       warm(c, target.tokens + [2]*50_000)
-      after = target.position
+      long = target.position
+      before = checkpoints(c).sort[-2]
+      assert_includes 128..639, long-before
       100.times { warm(c, target.tokens + [1]*101) }
-      assert_includes checkpoints(c), after
+      assert_includes checkpoints(c), before
+      refute_includes checkpoints(c), long
       c
     end
   end
@@ -846,9 +849,10 @@ class PromptCacheTest < Minitest::Test
       warm(c, ids)
       ids[-20] = 2
       assert_equal 7680, warm(c, ids)
-      # That is dropped with the next input.
+      # Also after the conversation has gone on.
       assert_equal 8192, warm(c, ids + [4]*100)
-      refute_includes checkpoints(c), 7680
+      ids[-20] = 5
+      assert_equal 7680, warm(c, ids)
       long = Array.new(20_748, 1)
       warm(c, long)
       long[100] = 2

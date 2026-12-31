@@ -69,8 +69,7 @@ module Citri
   # reference to it is released. bytes counts each once.
   class Blocks
     # system: whether it is a checkpoint at the end of a system message.
-    # question: whether it is one before the end of a long input.
-    Block = Struct.new(:bytes, :refs, :snapshots, :at, :system, :question) do
+    Block = Struct.new(:bytes, :refs, :snapshots, :at, :system) do
       # A block equals only itself, whatever it holds.
       def ==(other) = equal?(other)
       def eql?(other) = equal?(other)
@@ -140,16 +139,14 @@ module Citri
   # is indexed by position, cut at its checkpoints at least. Conversations with the same
   # beginning share both, whoever sent them.
   #
-  # Checkpoints are taken where conversations are likely to change: where the
-  # system message, the text that a request adds (an input here) and a response
-  # (an output) end, and a little before the end of a long input, for another
-  # question about the same document. How likely one is to be needed
-  # depends on how many inputs and outputs ago it was, whatever their length.
-  # So when the budget is used up, the checkpoint worth the least goes, by the
-  # tokens to prefill again without it for each input or output since: those
-  # after it in its conversation, and those in others since that was last used.
-  # What is left of a conversation lies further apart the older it is. See
-  # least_worth.
+  # Conversations are typically taken back or forked at a message boundary. So
+  # checkpoints are taken where the system message, each request and each
+  # response end, and shortly before the end of a long input (what a request
+  # adds), for another question about the same document. All stay while the
+  # budget has room. Then the one worth the least goes, by the tokens to prefill
+  # again without it for each request or response since: those after it in its
+  # conversation, and those in others since that was last used. What is left of
+  # a conversation lies further apart the older it is. See least_worth.
   #
   # The device's token history describes the K/V actually written there,
   # including any accepted draft tokens.
@@ -368,8 +365,6 @@ module Citri
       checkpoint_end if reuse
       @ends = @ends.select { |n| n <= position && n < boundary } << boundary
       @used = @clock += 1
-      # A long input's question can change only while it is the last input.
-      self.checkpoints = @checkpoints.reject { |n,block| block.question && n < position }
       bind(*@bound, **on) unless on.empty?
       @turn = nil
       @saved = false
@@ -941,7 +936,6 @@ module Citri
       return unless checkpoint_plan[position] && take_checkpoint(position)
       block = @checkpoints[position]
       block.system = true if position == @system_end
-      block.question = true if position == @question_edge
       describe(block, position)
       observe(:checkpoint, position)
     end
