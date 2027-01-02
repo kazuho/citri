@@ -18,7 +18,11 @@ module Citri
   #   complete(prepared, request, limit, timings) { |field, value| }
   #                            generate, yielding :content, :reasoning_content
   #                            or :tool_calls; returns the finish reason (first,
-  #                            if an array, as for citri 0.1)
+  #                            if an array, as for citri 0.1), optionally with
+  #                            an engine hash of extra completion metadata
+  #                            (nil: none), merged into usage.completion_tokens_details
+  #                            in both streamed and non-stream replies, omitted when
+  #                            empty
   #   parallel                 how many complete may run at a time, on threads of
   #                            their own; the others wait (default 1)
   #   prompt_cache             optionally, its PromptCache, for the slot actions
@@ -339,13 +343,16 @@ module Citri
               observed.call(field, value)
             end
           end
-          reason, = running.synchronize { complete(prepared, request, limit, timings, &emit) }
+          result = running.synchronize { complete(prepared, request, limit, timings, &emit) }
+          reason = result[0]
+          details = result[2]
           stats = timings.to_h
           warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
           usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: stats[:cache_n]},
                    completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
+          usage[:completion_tokens_details] = details if details.is_a?(Hash) && !details.empty?
           finish = reason
           [reason, usage, stats]
         rescue Cancelled
