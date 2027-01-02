@@ -460,6 +460,28 @@ class OpenAITest < Minitest::Test
     refute frames.last.dig('usage').key?('completion_tokens_details')
   end
 
+  def test_legacy_engine_return_values_remain_supported
+    string_engine = Engine.new(pieces: %w[he llo])
+    string_engine.define_singleton_method(:complete) do |prepared, request, limit, timings, &emit|
+      super(prepared, request, limit, timings, &emit)[0]
+    end
+    _, _, body = quiet { post(string_engine, '/v1/completions', prompt: 'abc') }
+    reply = JSON.parse(body)
+    assert_equal 'stop', reply.dig('choices', 0, 'finish_reason')
+    assert_equal 'hello', reply.dig('choices', 0, 'text')
+    refute reply.dig('usage').key?('completion_tokens_details')
+
+    two_value_engine = Engine.new(pieces: %w[he llo])
+    two_value_engine.define_singleton_method(:complete) do |prepared, request, limit, timings, &emit|
+      super(prepared, request, limit, timings, &emit)[0, 2]
+    end
+    _, _, body = quiet { post(two_value_engine, '/v1/completions', prompt: 'abc') }
+    reply = JSON.parse(body)
+    assert_equal 'stop', reply.dig('choices', 0, 'finish_reason')
+    assert_equal 'hello', reply.dig('choices', 0, 'text')
+    refute reply.dig('usage').key?('completion_tokens_details')
+  end
+
   def test_timings_report_drafts_as_llama_server
     timings = Citri::OpenAI::Timings.new
     timings.start_prompt(1, 0)
