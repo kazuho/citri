@@ -14,7 +14,7 @@ class OpenAITest < Minitest::Test
     include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
     attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
-    attr_accessor :pieces, :failure, :problem
+    attr_accessor :pieces, :failure, :problem, :completion_details
 
     def initialize(pieces: [], seed: nil, max_output_tokens: nil)
       @model_id, @context_size, @pieces, @default_seed, @max_output_tokens = 'fake', 16, pieces, seed, max_output_tokens
@@ -45,7 +45,7 @@ class OpenAITest < Minitest::Test
         output.finish
         timings.predicted_n == limit ? 'length' : 'stop'
       end
-      [reason, 0]
+      [reason, 0, completion_details]
     end
 
     def close; end
@@ -404,6 +404,82 @@ class OpenAITest < Minitest::Test
     quiet { post(engine, '/v1/completions', {'prompt' => 'abcd'}) }
     finish = events.last.last
     assert_equal ['error', nil, 'RuntimeError'], finish.values_at(:finish, :usage, :error)
+  end
+
+  def test_response_without_metadata_is_unchanged
+    engine = Engine.new(pieces: %w[he llo])
+    _, _, body = quiet { post(engine, '/v1/completions', prompt: 'abc') }
+    reply = JSON.parse(body)
+    assert_equal 'stop', reply.dig('choices', 0, 'finish_reason')
+    refute reply.dig('usage').key?('completion_tokens_details')
+  end
+
+  def test_empty_completion_metadata_is_omitted
+    engine = Engine.new(pieces: %w[he llo])
+    engine.completion_details = {}
+    _, _, body = quiet { post(engine, '/v1/completions', prompt: 'abc') }
+    refute JSON.parse(body).dig('usage').key?('completion_tokens_details')
+  end
+
+  def test_nonstream_reply_carries_completion_metadata
+    engine = Engine.new(pieces: %w[he llo])
+    engine.completion_details = {reasoning_wrap_up: 'loop'}
+    _, _, body = quiet { post(engine, '/v1/completions', prompt: 'abc') }
+    reply = JSON.parse(body)
+    assert_equal 'stop', reply.dig('choices', 0, 'finish_reason')
+    assert_equal({'reasoning_wrap_up' => 'loop'}, reply.dig('usage', 'completion_tokens_details'))
+    assert_equal 2, reply.dig('usage', 'completion_tokens')
+  end
+
+  def test_stream_usage_chunk_carries_completion_metadata
+    engine = Engine.new(pieces: %w[he llo])
+    engine.completion_details = {reasoning_wrap_up: 'loop'}
+    _, _, body = quiet do
+      post(engine, '/v1/chat/completions', messages: [{role: 'user', content: 'abc'}],
+           stream: true, stream_options: {include_usage: true})
+    end
+    frames = body.split("\n\n").map { |line| line.delete_prefix('data: ') }
+    assert_equal '[DONE]', frames.pop
+    frames.map! { |f| JSON.parse(f) }
+    finish = frames[-2].dig('choices', 0, 'finish_reason')
+    assert_equal 'stop', finish
+    assert_equal({'reasoning_wrap_up' => 'loop'}, frames.last.dig('usage', 'completion_tokens_details'))
+    assert_equal 2, frames.last.dig('usage', 'completion_tokens')
+  end
+
+  def test_stream_omits_completion_details_without_metadata
+    engine = Engine.new(pieces: %w[he llo])
+    _, _, body = quiet do
+      post(engine, '/v1/chat/completions', messages: [{role: 'user', content: 'abc'}],
+           stream: true, stream_options: {include_usage: true})
+    end
+    frames = body.split("\n\n").map { |line| line.delete_prefix('data: ') }
+    assert_equal '[DONE]', frames.pop
+    frames.map! { |f| JSON.parse(f) }
+    assert_equal 'stop', frames[-2].dig('choices', 0, 'finish_reason')
+    refute frames.last.dig('usage').key?('completion_tokens_details')
+  end
+
+  def test_legacy_engine_return_values_remain_supported
+    string_engine = Engine.new(pieces: %w[he llo])
+    string_engine.define_singleton_method(:complete) do |prepared, request, limit, timings, &emit|
+      super(prepared, request, limit, timings, &emit)[0]
+    end
+    _, _, body = quiet { post(string_engine, '/v1/completions', prompt: 'abc') }
+    reply = JSON.parse(body)
+    assert_equal 'stop', reply.dig('choices', 0, 'finish_reason')
+    assert_equal 'hello', reply.dig('choices', 0, 'text')
+    refute reply.dig('usage').key?('completion_tokens_details')
+
+    two_value_engine = Engine.new(pieces: %w[he llo])
+    two_value_engine.define_singleton_method(:complete) do |prepared, request, limit, timings, &emit|
+      super(prepared, request, limit, timings, &emit)[0, 2]
+    end
+    _, _, body = quiet { post(two_value_engine, '/v1/completions', prompt: 'abc') }
+    reply = JSON.parse(body)
+    assert_equal 'stop', reply.dig('choices', 0, 'finish_reason')
+    assert_equal 'hello', reply.dig('choices', 0, 'text')
+    refute reply.dig('usage').key?('completion_tokens_details')
   end
 
   def test_timings_report_drafts_as_llama_server
